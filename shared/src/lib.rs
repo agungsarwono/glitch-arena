@@ -4,22 +4,43 @@ pub const ARENA_WIDTH: f32 = 1600.0;
 pub const ARENA_HEIGHT: f32 = 1000.0;
 pub const PLAYER_RADIUS: f32 = 18.0;
 pub const BULLET_RADIUS: f32 = 5.0;
-pub const PLAYER_SPEED: f32 = 270.0;
-pub const BULLET_SPEED: f32 = 720.0;
-pub const MAX_HP: i32 = 100;
+pub const HYPER_CORE_BULLET_RADIUS: f32 = 8.0;
+pub const PLAYER_SPEED: f32 = 225.0;
+pub const BULLET_SPEED: f32 = 460.0;
+pub const MAX_HP: i32 = 200;
 pub const BULLET_DAMAGE: i32 = 25;
-pub const FIRE_COOLDOWN_SECS: f32 = 0.22;
-pub const OVERCLOCK_FIRE_COOLDOWN_SECS: f32 = 0.11;
+pub const HYPER_CORE_DAMAGE: i32 = 45;
+pub const FIRE_COOLDOWN_SECS: f32 = 0.28;
+pub const OVERCLOCK_FIRE_COOLDOWN_SECS: f32 = 0.14;
 pub const OVERCLOCK_DURATION_SECS: f32 = 6.0;
-pub const BOT_FIRE_COOLDOWN_SECS: f32 = 0.40;
+pub const PLASMA_SHIELD_AMOUNT: i32 = 80;
+pub const HYPER_CORE_DURATION_SECS: f32 = 6.0;
+pub const PHASE_BOOST_DURATION_SECS: f32 = 6.0;
+pub const PHASE_BOOST_SPEED_MULT: f32 = 1.35;
+pub const RICOCHET_DURATION_SECS: f32 = 7.0;
+pub const BOT_FIRE_COOLDOWN_SECS: f32 = 0.44;
 pub const SPAWN_SHIELD_SECS: f32 = 2.0;
-pub const DASH_SPEED: f32 = 820.0;
+pub const DASH_SPEED: f32 = 700.0;
 pub const DASH_DURATION_SECS: f32 = 0.16;
 pub const DASH_COOLDOWN_SECS: f32 = 1.8;
 pub const PICKUP_RADIUS: f32 = 14.0;
-pub const HEAL_AMOUNT: i32 = 40;
+pub const HEAL_AMOUNT: i32 = 70;
 pub const TARGET_MIN_COMBATANTS: usize = 5;
 pub const SERVER_TICK_HZ: u64 = 30;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum StageId {
+    #[default]
+    NeonCyber,
+    Frontline1944,
+    ArcanePixel,
+}
+
+pub const ALL_STAGES: &[StageId] = &[
+    StageId::NeonCyber,
+    StageId::Frontline1944,
+    StageId::ArcanePixel,
+];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Obstacle {
@@ -29,7 +50,7 @@ pub struct Obstacle {
     pub h: f32,
 }
 
-/// Six symmetric circuit-board walls inside the 1600x1000 arena.
+/// Six symmetric circuit-board walls inside Cyber Grid.
 pub const OBSTACLES: &[Obstacle] = &[
     Obstacle { x: 680.0, y: 220.0, w: 240.0, h: 28.0 },
     Obstacle { x: 680.0, y: 752.0, w: 240.0, h: 28.0 },
@@ -38,6 +59,123 @@ pub const OBSTACLES: &[Obstacle] = &[
     Obstacle { x: 1260.0, y: 180.0, w: 40.0, h: 180.0 },
     Obstacle { x: 1260.0, y: 640.0, w: 40.0, h: 180.0 },
 ];
+
+const REACTOR_OBSTACLES: &[Obstacle] = &[
+    Obstacle { x: 720.0, y: 420.0, w: 160.0, h: 160.0 },
+    Obstacle { x: 260.0, y: 200.0, w: 140.0, h: 32.0 },
+    Obstacle { x: 1200.0, y: 200.0, w: 140.0, h: 32.0 },
+    Obstacle { x: 260.0, y: 768.0, w: 140.0, h: 32.0 },
+    Obstacle { x: 1200.0, y: 768.0, w: 140.0, h: 32.0 },
+    Obstacle { x: 430.0, y: 400.0, w: 36.0, h: 200.0 },
+    Obstacle { x: 1134.0, y: 400.0, w: 36.0, h: 200.0 },
+];
+
+const VOID_OBSTACLES: &[Obstacle] = &[
+    Obstacle { x: 220.0, y: 240.0, w: 380.0, h: 24.0 },
+    Obstacle { x: 1000.0, y: 240.0, w: 380.0, h: 24.0 },
+    Obstacle { x: 220.0, y: 736.0, w: 380.0, h: 24.0 },
+    Obstacle { x: 1000.0, y: 736.0, w: 380.0, h: 24.0 },
+    Obstacle { x: 788.0, y: 120.0, w: 24.0, h: 210.0 },
+    Obstacle { x: 788.0, y: 670.0, w: 24.0, h: 210.0 },
+];
+
+const CYBER_SPAWNS: &[(f32, f32)] = &[
+    (160.0, 160.0),
+    (1440.0, 160.0),
+    (160.0, 840.0),
+    (1440.0, 840.0),
+    (800.0, 500.0),
+    (520.0, 500.0),
+    (1080.0, 500.0),
+    (800.0, 120.0),
+    (800.0, 880.0),
+];
+
+const REACTOR_SPAWNS: &[(f32, f32)] = &[
+    (140.0, 140.0),
+    (1460.0, 140.0),
+    (140.0, 860.0),
+    (1460.0, 860.0),
+    (160.0, 500.0),
+    (1440.0, 500.0),
+    (800.0, 140.0),
+    (800.0, 860.0),
+    (590.0, 500.0),
+];
+
+const VOID_SPAWNS: &[(f32, f32)] = &[
+    (130.0, 140.0),
+    (1470.0, 140.0),
+    (130.0, 860.0),
+    (1470.0, 860.0),
+    (140.0, 500.0),
+    (1460.0, 500.0),
+    (650.0, 120.0),
+    (950.0, 880.0),
+    (800.0, 500.0),
+];
+
+const CYBER_PICKUPS: &[(f32, f32)] = &[
+    (800.0, 500.0),
+    (480.0, 260.0),
+    (1120.0, 260.0),
+    (480.0, 740.0),
+    (1120.0, 740.0),
+    (800.0, 120.0),
+    (800.0, 880.0),
+];
+
+const REACTOR_PICKUPS: &[(f32, f32)] = &[
+    (800.0, 240.0),
+    (800.0, 760.0),
+    (580.0, 500.0),
+    (1020.0, 500.0),
+    (240.0, 500.0),
+    (1360.0, 500.0),
+];
+
+const VOID_PICKUPS: &[(f32, f32)] = &[
+    (800.0, 500.0),
+    (440.0, 500.0),
+    (1160.0, 500.0),
+    (440.0, 130.0),
+    (1160.0, 870.0),
+    (800.0, 390.0),
+];
+
+impl StageId {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            StageId::NeonCyber => "NEON CYBER",
+            StageId::Frontline1944 => "FRONTLINE 1944",
+            StageId::ArcanePixel => "ARCANE PIXEL",
+        }
+    }
+
+    pub fn obstacles(self) -> &'static [Obstacle] {
+        match self {
+            StageId::NeonCyber => OBSTACLES,
+            StageId::Frontline1944 => REACTOR_OBSTACLES,
+            StageId::ArcanePixel => VOID_OBSTACLES,
+        }
+    }
+
+    pub fn spawn_points(self) -> &'static [(f32, f32)] {
+        match self {
+            StageId::NeonCyber => CYBER_SPAWNS,
+            StageId::Frontline1944 => REACTOR_SPAWNS,
+            StageId::ArcanePixel => VOID_SPAWNS,
+        }
+    }
+
+    pub fn pickup_spawn_points(self) -> &'static [(f32, f32)] {
+        match self {
+            StageId::NeonCyber => CYBER_PICKUPS,
+            StageId::Frontline1944 => REACTOR_PICKUPS,
+            StageId::ArcanePixel => VOID_PICKUPS,
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayerInput {
@@ -52,7 +190,11 @@ pub struct PlayerInput {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum ClientMsg {
-    Join { name: String },
+    Join {
+        name: String,
+        #[serde(default)]
+        stage: StageId,
+    },
     Input(PlayerInput),
 }
 
@@ -73,12 +215,21 @@ pub struct PlayerState {
     pub dash_active: bool,
     pub rapid_fire_secs: f32,
     pub hit_flash_secs: f32,
+    pub plasma_shield: i32,
+    pub hyper_core_secs: f32,
+    pub phase_boost_secs: f32,
+    pub ricochet_secs: f32,
+    pub weapon_level: u8,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickupKind {
     Heal,
     Overclock,
+    PlasmaShield,
+    HyperCore,
+    PhaseBoost,
+    Ricochet,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -96,6 +247,7 @@ pub enum EffectKind {
     Dash,
     Pickup,
     WallSpark,
+    LevelUp,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -122,6 +274,7 @@ pub struct BulletState {
     pub owner_id: u32,
     pub x: f32,
     pub y: f32,
+    pub radius: f32,
     pub color: String,
 }
 
@@ -133,6 +286,7 @@ pub enum ServerMsg {
         arena_height: f32,
     },
     Snapshot {
+        stage: StageId,
         players: Vec<PlayerState>,
         bullets: Vec<BulletState>,
         kill_feed: Vec<KillEvent>,
@@ -141,27 +295,24 @@ pub enum ServerMsg {
     },
 }
 
-/// Returns true when the straight line between `(x1, y1)` and `(x2, y2)` is clear of obstacles.
-pub fn has_line_of_sight(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist < 1.0 {
-        return true;
+/// Returns the weapon upgrade tier (1..=4) for a given kill score.
+pub fn weapon_level_for_score(score: u32) -> u8 {
+    match score {
+        0..=1 => 1,
+        2..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
     }
-    let steps = (dist / 12.0).ceil() as usize;
-    for i in 1..steps {
-        let t = i as f32 / steps as f32;
-        let sx = x1 + dx * t;
-        let sy = y1 + dy * t;
-        if OBSTACLES
-            .iter()
-            .any(|obs| circle_rect_overlap(sx, sy, BULLET_RADIUS, obs))
-        {
-            return false;
-        }
+}
+
+/// Returns the kill score threshold needed for the next weapon upgrade, or `None` at Lv.4.
+pub fn next_upgrade_score(level: u8) -> Option<u32> {
+    match level {
+        1 => Some(2),
+        2 => Some(5),
+        3 => Some(9),
+        _ => None,
     }
-    true
 }
 
 /// Sanitizes a player's nickname: strips control chars, collapses whitespace, and caps at 16 chars.
@@ -197,9 +348,9 @@ pub fn circle_rect_overlap(cx: f32, cy: f32, r: f32, rect: &Obstacle) -> bool {
     dx * dx + dy * dy < r * r
 }
 
-/// Pushes a circle out of arena obstacles and clamps it within the arena bounds.
-pub fn resolve_circle_obstacles(x: &mut f32, y: &mut f32, r: f32) {
-    for rect in OBSTACLES {
+/// Pushes a circle out of a stage's obstacles and clamps it within the arena bounds.
+pub fn resolve_circle_obstacles_for_stage(stage: StageId, x: &mut f32, y: &mut f32, r: f32) {
+    for rect in stage.obstacles() {
         let closest_x = x.clamp(rect.x, rect.x + rect.w);
         let closest_y = y.clamp(rect.y, rect.y + rect.h);
         let dx = *x - closest_x;
@@ -213,7 +364,6 @@ pub fn resolve_circle_obstacles(x: &mut f32, y: &mut f32, r: f32) {
                 *x += (dx / dist) * push;
                 *y += (dy / dist) * push;
             } else {
-                // Center is inside the rectangle; push out along the shortest axis.
                 let left_pen = *x - rect.x;
                 let right_pen = (rect.x + rect.w) - *x;
                 let top_pen = *y - rect.y;
@@ -236,15 +386,47 @@ pub fn resolve_circle_obstacles(x: &mut f32, y: &mut f32, r: f32) {
     *y = y.clamp(r, ARENA_HEIGHT - r);
 }
 
+/// Pushes a circle out of Neon Cyber obstacles and clamps it within arena bounds.
+pub fn resolve_circle_obstacles(x: &mut f32, y: &mut f32, r: f32) {
+    resolve_circle_obstacles_for_stage(StageId::NeonCyber, x, y, r);
+}
+
+/// Returns true when the straight line between `(x1, y1)` and `(x2, y2)` is clear of stage obstacles.
+pub fn has_line_of_sight_for_stage(stage: StageId, x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 1.0 {
+        return true;
+    }
+    let obstacles = stage.obstacles();
+    let steps = (dist / 12.0).ceil() as usize;
+    for i in 1..steps {
+        let t = i as f32 / steps as f32;
+        let sx = x1 + dx * t;
+        let sy = y1 + dy * t;
+        if obstacles
+            .iter()
+            .any(|obs| circle_rect_overlap(sx, sy, BULLET_RADIUS, obs))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true when the straight line between `(x1, y1)` and `(x2, y2)` is clear of Neon Cyber obstacles.
+pub fn has_line_of_sight(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
+    has_line_of_sight_for_stage(StageId::NeonCyber, x1, y1, x2, y2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn line_of_sight_detects_clear_and_blocked_paths() {
-        // Middle horizontal corridor is open
         assert!(has_line_of_sight(200.0, 500.0, 1400.0, 500.0));
-        // Crossing the top center wall at (680..920, 220..248) must be blocked
         assert!(!has_line_of_sight(800.0, 150.0, 800.0, 320.0));
     }
 
@@ -270,5 +452,49 @@ mod tests {
             sanitize_nickname("12345678901234567890"),
             "1234567890123456"
         );
+    }
+
+    #[test]
+    fn weapon_level_scales_from_1_to_4() {
+        assert_eq!(weapon_level_for_score(0), 1);
+        assert_eq!(weapon_level_for_score(1), 1);
+        assert_eq!(weapon_level_for_score(2), 2);
+        assert_eq!(weapon_level_for_score(4), 2);
+        assert_eq!(weapon_level_for_score(5), 3);
+        assert_eq!(weapon_level_for_score(8), 3);
+        assert_eq!(weapon_level_for_score(9), 4);
+        assert_eq!(next_upgrade_score(1), Some(2));
+        assert_eq!(next_upgrade_score(4), None);
+    }
+
+    #[test]
+    fn all_stages_spawn_points_are_obstacle_free() {
+        for &stage in ALL_STAGES {
+            let obstacles = stage.obstacles();
+            for &(sx, sy) in stage.spawn_points() {
+                assert!(
+                    sx >= PLAYER_RADIUS && sx <= ARENA_WIDTH - PLAYER_RADIUS,
+                    "{stage:?} spawn ({sx}, {sy}) out of X bounds"
+                );
+                assert!(
+                    sy >= PLAYER_RADIUS && sy <= ARENA_HEIGHT - PLAYER_RADIUS,
+                    "{stage:?} spawn ({sx}, {sy}) out of Y bounds"
+                );
+                for obs in obstacles {
+                    assert!(
+                        !circle_rect_overlap(sx, sy, PLAYER_RADIUS + 4.0, obs),
+                        "{stage:?} spawn ({sx}, {sy}) overlaps obstacle {obs:?}"
+                    );
+                }
+            }
+            for &(px, py) in stage.pickup_spawn_points() {
+                for obs in obstacles {
+                    assert!(
+                        !circle_rect_overlap(px, py, PICKUP_RADIUS + 4.0, obs),
+                        "{stage:?} pickup ({px}, {py}) overlaps obstacle {obs:?}"
+                    );
+                }
+            }
+        }
     }
 }

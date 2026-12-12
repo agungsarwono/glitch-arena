@@ -1,7 +1,7 @@
 use shared::{
-    sanitize_nickname, BulletState, ClientMsg, EffectEvent, EffectKind, KillEvent, PickupKind,
-    PickupState, PlayerInput, PlayerState, ServerMsg, ARENA_HEIGHT, ARENA_WIDTH, BULLET_RADIUS,
-    MAX_HP, OBSTACLES, PICKUP_RADIUS, PLAYER_RADIUS,
+    next_upgrade_score, sanitize_nickname, BulletState, ClientMsg, EffectEvent, EffectKind,
+    KillEvent, PickupKind, PickupState, PlayerInput, PlayerState, ServerMsg, StageId, ARENA_HEIGHT,
+    ARENA_WIDTH, MAX_HP, PICKUP_RADIUS, PLASMA_SHIELD_AMOUNT, PLAYER_RADIUS,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -154,6 +154,8 @@ struct ClientState {
     my_id: Option<u32>,
     connected: bool,
     joined: bool,
+    selected_stage: StageId,
+    current_stage: StageId,
     input: PlayerInput,
     last_sent_input: PlayerInput,
     last_send_ms: f64,
@@ -190,6 +192,8 @@ impl ClientState {
             my_id: None,
             connected: false,
             joined: false,
+            selected_stage: StageId::NeonCyber,
+            current_stage: StageId::NeonCyber,
             input: PlayerInput::default(),
             last_sent_input: PlayerInput::default(),
             last_send_ms: 0.0,
@@ -219,6 +223,25 @@ impl ClientState {
             ui_dirty: true,
             ws: None,
         }
+    }
+
+    fn clear_arena_visuals(&mut self) {
+        self.players.clear();
+        self.bullets.clear();
+        self.pickups.clear();
+        self.kill_feed.clear();
+        self.pending_effects.clear();
+        self.render_players.clear();
+        self.render_bullets.clear();
+        self.prev_bullets.clear();
+        self.seen_bullets.clear();
+        self.particles.clear();
+        self.rings.clear();
+        self.afterimages.clear();
+        self.floating_texts.clear();
+        self.shake_intensity = 0.0;
+        self.damage_vignette = 0.0;
+        self.ui_dirty = true;
     }
 
     fn next_rand(&mut self) -> f64 {
@@ -332,6 +355,49 @@ fn save_nickname(window: &Window, name: &str) {
     }
 }
 
+fn select_stage_ui(state: &Rc<RefCell<ClientState>>, doc: &Document, stage: StageId) {
+    state.borrow_mut().selected_stage = stage;
+    let pairs = [
+        ("stage-cyber", StageId::NeonCyber),
+        ("stage-ww2", StageId::Frontline1944),
+        ("stage-pixel", StageId::ArcanePixel),
+    ];
+    for (id, st) in pairs {
+        if let Some(el) = doc.get_element_by_id(id) {
+            if st == stage {
+                let _ = el.class_list().add_1("selected");
+            } else {
+                let _ = el.class_list().remove_1("selected");
+            }
+        }
+    }
+}
+
+fn open_stage_menu(state: &Rc<RefCell<ClientState>>, doc: &Document) {
+    {
+        let mut s = state.borrow_mut();
+        s.joined = false;
+        s.input.up = false;
+        s.input.down = false;
+        s.input.left = false;
+        s.input.right = false;
+        s.input.shoot = false;
+        s.input.dash = false;
+    }
+    if let Some(overlay) = doc.get_element_by_id("join-overlay") {
+        let _ = overlay.class_list().remove_1("hidden");
+    }
+    if let Some(canvas) = doc.get_element_by_id("game-canvas") {
+        let _ = canvas.class_list().remove_1("in-game");
+    }
+    if let Some(input) = doc
+        .get_element_by_id("name-input")
+        .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+    {
+        let _ = input.focus();
+    }
+}
+
 fn connect_websocket(state: Rc<RefCell<ClientState>>, window: &Window, doc: Document) {
     let url = match build_ws_url(window) {
         Ok(u) => u,
@@ -376,12 +442,14 @@ fn connect_websocket(state: Rc<RefCell<ClientState>>, window: &Window, doc: Docu
                         s.my_id = Some(id);
                     }
                     ServerMsg::Snapshot {
+                        stage,
                         players,
                         bullets,
                         kill_feed,
                         pickups,
                         effects,
                     } => {
+                        s.current_stage = stage;
                         s.players = players;
                         s.bullets = bullets;
                         s.kill_feed = kill_feed;
@@ -438,12 +506,20 @@ fn trigger_join(state: &Rc<RefCell<ClientState>>, window: &Window, doc: &Documen
 
     set_join_error(doc, "");
     save_nickname(window, &name);
+
+    let stage = s.selected_stage;
+    s.clear_arena_visuals();
+    s.current_stage = stage;
+    s.joined = true;
+
     if let Some(hud_name) = doc.get_element_by_id("hud-name") {
         hud_name.set_text_content(Some(&name));
     }
+    if let Some(hud_stage) = doc.get_element_by_id("hud-stage") {
+        hud_stage.set_text_content(Some(stage.display_name()));
+    }
 
-    send_client_msg(&s, &ClientMsg::Join { name });
-    s.joined = true;
+    send_client_msg(&s, &ClientMsg::Join { name, stage });
 
     if let Some(overlay) = doc.get_element_by_id("join-overlay") {
         let _ = overlay.class_list().add_1("hidden");
@@ -485,6 +561,26 @@ fn setup_events(
     doc: &Document,
     canvas: &HtmlCanvasElement,
 ) {
+    let stage_cards = [
+        ("stage-cyber", StageId::NeonCyber),
+        ("stage-ww2", StageId::Frontline1944),
+        ("stage-pixel", StageId::ArcanePixel),
+    ];
+    for (id, stage) in stage_cards {
+        if let Some(card) = doc
+            .get_element_by_id(id)
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+        {
+            let state_st = Rc::clone(&state);
+            let doc_st = doc.clone();
+            let onclick = Closure::<dyn FnMut()>::new(move || {
+                select_stage_ui(&state_st, &doc_st, stage);
+            });
+            card.set_onclick(Some(onclick.as_ref().unchecked_ref()));
+            onclick.forget();
+        }
+    }
+
     if let Some(btn) = doc
         .get_element_by_id("join-btn")
         .and_then(|el| el.dyn_into::<HtmlButtonElement>().ok())
@@ -522,6 +618,11 @@ fn setup_events(
     let state_kd = Rc::clone(&state);
     let doc_kd = doc.clone();
     let onkeydown = Closure::<dyn FnMut(KeyboardEvent)>::new(move |e: KeyboardEvent| {
+        if e.code() == "Escape" && state_kd.borrow().joined {
+            e.prevent_default();
+            open_stage_menu(&state_kd, &doc_kd);
+            return;
+        }
         let mut s = state_kd.borrow_mut();
         if !s.joined {
             return;
@@ -718,6 +819,7 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
     let my_id = state.my_id;
     let cam_x = state.camera_x;
     let cam_y = state.camera_y;
+    let stage = state.current_stage;
 
     for ev in effects {
         let ex = ev.x as f64;
@@ -741,7 +843,11 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
                         x: ex,
                         y: ey - 16.0,
                         text: format!("-{}", ev.value),
-                        color: "#ff2a85".to_string(),
+                        color: if stage == StageId::Frontline1944 {
+                            "#fde047".to_string()
+                        } else {
+                            "#ff2a85".to_string()
+                        },
                         life: 0.75,
                         max_life: 0.75,
                     });
@@ -775,10 +881,15 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
                     life: 0.45,
                     max_life: 0.45,
                 });
+                let kill_label = match stage {
+                    StageId::NeonCyber => "ELIMINATED!",
+                    StageId::Frontline1944 => "DOWN!",
+                    StageId::ArcanePixel => "VANQUISHED!",
+                };
                 state.floating_texts.push(FloatingText {
                     x: ex,
                     y: ey - 24.0,
-                    text: "ELIMINATED!".to_string(),
+                    text: kill_label.to_string(),
                     color: ev.color,
                     life: 1.0,
                     max_life: 1.0,
@@ -814,10 +925,13 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
                     life: 0.32,
                     max_life: 0.32,
                 });
-                let label = if ev.value > 0 {
-                    format!("+{} HP", ev.value)
-                } else {
-                    "OVERCLOCK!".to_string()
+                let label = match ev.value {
+                    1 => "OVERCLOCK!".to_string(),
+                    2 => "HEAVY MG!".to_string(),
+                    3 => "HASTE POTION!".to_string(),
+                    4 => "ARCANE BOUNCE!".to_string(),
+                    v if ev.color == "#00f5ff" => format!("+{v} ARMOR"),
+                    v => format!("+{v} HP"),
                 };
                 state.floating_texts.push(FloatingText {
                     x: ex,
@@ -833,6 +947,38 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
             }
             EffectKind::WallSpark => {
                 state.spawn_burst(ex, ey, &ev.color, 6, 150.0, 0.20);
+            }
+            EffectKind::LevelUp => {
+                state.spawn_burst(ex, ey, "#facc15", 24, 280.0, 0.50);
+                state.rings.push(ShockwaveRing {
+                    x: ex,
+                    y: ey,
+                    radius: 10.0,
+                    max_radius: 58.0,
+                    color: "#facc15".to_string(),
+                    life: 0.34,
+                    max_life: 0.34,
+                });
+                state.rings.push(ShockwaveRing {
+                    x: ex,
+                    y: ey,
+                    radius: 14.0,
+                    max_radius: 92.0,
+                    color: "#ffffff".to_string(),
+                    life: 0.44,
+                    max_life: 0.44,
+                });
+                state.floating_texts.push(FloatingText {
+                    x: ex,
+                    y: ey - 24.0,
+                    text: format!("WEAPON LV.{}!", ev.value),
+                    color: "#facc15".to_string(),
+                    life: 1.1,
+                    max_life: 1.1,
+                });
+                if ev.target_id == my_id && my_id.is_some() {
+                    state.sound.play_pickup();
+                }
             }
         }
     }
@@ -868,54 +1014,237 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
     state.damage_vignette = (state.damage_vignette - 1.8 * dt).max(0.0);
 }
 
-fn draw_arena_grid(ctx: &CanvasRenderingContext2d) {
-    ctx.set_stroke_style_str("rgba(0, 245, 255, 0.08)");
-    ctx.set_line_width(1.0);
-    let step = 80.0;
+fn draw_arena_floor(ctx: &CanvasRenderingContext2d, stage: StageId) {
+    ctx.set_shadow_blur(0.0);
+    match stage {
+        StageId::NeonCyber => {
+            ctx.set_stroke_style_str("rgba(0, 245, 255, 0.08)");
+            ctx.set_line_width(1.0);
+            let step = 80.0;
+            let mut x = 0.0;
+            while x <= ARENA_WIDTH as f64 {
+                ctx.begin_path();
+                ctx.move_to(x, 0.0);
+                ctx.line_to(x, ARENA_HEIGHT as f64);
+                ctx.stroke();
+                x += step;
+            }
+            let mut y = 0.0;
+            while y <= ARENA_HEIGHT as f64 {
+                ctx.begin_path();
+                ctx.move_to(0.0, y);
+                ctx.line_to(ARENA_WIDTH as f64, y);
+                ctx.stroke();
+                y += step;
+            }
+            ctx.save();
+            ctx.set_stroke_style_str("#00f5ff");
+            ctx.set_shadow_color("#00f5ff");
+            ctx.set_shadow_blur(14.0);
+            ctx.set_line_width(3.0);
+            ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
+            ctx.restore();
+        }
+        StageId::Frontline1944 => {
+            // Cartoonist olive battlefield floor + dirt patches + grass tufts + comic border
+            ctx.set_fill_style_str("#566840");
+            ctx.fill_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
 
-    let mut x = 0.0;
-    while x <= ARENA_WIDTH as f64 {
-        ctx.begin_path();
-        ctx.move_to(x, 0.0);
-        ctx.line_to(x, ARENA_HEIGHT as f64);
-        ctx.stroke();
-        x += step;
+            // Subtle comic battlefield terrain patches
+            ctx.set_fill_style_str("#695b3f");
+            let dirt_patches = [
+                (220.0, 180.0, 95.0, 52.0),
+                (1320.0, 210.0, 110.0, 58.0),
+                (780.0, 480.0, 260.0, 210.0),
+                (310.0, 790.0, 120.0, 62.0),
+                (1210.0, 780.0, 105.0, 55.0),
+            ];
+            for (px, py, rw, rh) in dirt_patches {
+                ctx.fill_rect(px, py, rw, rh);
+            }
+
+            // Comic grass tuft accents
+            ctx.set_stroke_style_str("#3c4c2a");
+            ctx.set_line_width(2.0);
+            let mut gx = 90.0;
+            while gx < ARENA_WIDTH as f64 - 60.0 {
+                let mut gy = 90.0;
+                while gy < ARENA_HEIGHT as f64 - 60.0 {
+                    ctx.begin_path();
+                    ctx.move_to(gx - 5.0, gy + 3.0);
+                    ctx.line_to(gx, gy - 5.0);
+                    ctx.line_to(gx + 5.0, gy + 3.0);
+                    ctx.stroke();
+                    gy += 180.0;
+                }
+                gx += 210.0;
+            }
+
+            // Thick comic trench border
+            ctx.set_stroke_style_str("#7c542b");
+            ctx.set_line_width(10.0);
+            ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
+            ctx.set_stroke_style_str("#181818");
+            ctx.set_line_width(4.0);
+            ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
+        }
+        StageId::ArcanePixel => {
+            // 8-bit retro stone dungeon tile floor
+            ctx.set_fill_style_str("#1b1829");
+            ctx.fill_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
+
+            let tile = 64.0;
+            let mut tx = 0;
+            while (tx as f64) * tile < ARENA_WIDTH as f64 {
+                let mut ty = 0;
+                while (ty as f64) * tile < ARENA_HEIGHT as f64 {
+                    let x = tx as f64 * tile;
+                    let y = ty as f64 * tile;
+                    if (tx + ty) % 2 == 0 {
+                        ctx.set_fill_style_str("#231f36");
+                        ctx.fill_rect(x + 2.0, y + 2.0, tile - 4.0, tile - 4.0);
+                    }
+                    // Tiny pixel crack detail
+                    if (tx * 7 + ty * 13) % 5 == 0 {
+                        ctx.set_fill_style_str("#131020");
+                        ctx.fill_rect(x + 16.0, y + 20.0, 12.0, 4.0);
+                        ctx.fill_rect(x + 24.0, y + 24.0, 4.0, 8.0);
+                    }
+                    ty += 1;
+                }
+                tx += 1;
+            }
+
+            // Pixel castle perimeter wall
+            ctx.set_stroke_style_str("#4b436e");
+            ctx.set_line_width(8.0);
+            ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
+            ctx.set_stroke_style_str("#0d0b14");
+            ctx.set_line_width(3.0);
+            ctx.stroke_rect(4.0, 4.0, ARENA_WIDTH as f64 - 8.0, ARENA_HEIGHT as f64 - 8.0);
+        }
     }
-
-    let mut y = 0.0;
-    while y <= ARENA_HEIGHT as f64 {
-        ctx.begin_path();
-        ctx.move_to(0.0, y);
-        ctx.line_to(ARENA_WIDTH as f64, y);
-        ctx.stroke();
-        y += step;
-    }
-
-    ctx.save();
-    ctx.set_stroke_style_str("#00f5ff");
-    ctx.set_shadow_color("#00f5ff");
-    ctx.set_shadow_blur(14.0);
-    ctx.set_line_width(3.0);
-    ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
-    ctx.restore();
 }
 
-fn draw_obstacles(ctx: &CanvasRenderingContext2d) {
-    ctx.save();
-    ctx.set_fill_style_str("rgba(15, 23, 42, 0.92)");
-    ctx.set_stroke_style_str("#ff2a85");
-    ctx.set_shadow_color("#ff2a85");
-    ctx.set_shadow_blur(12.0);
-    ctx.set_line_width(2.0);
+fn draw_obstacles(ctx: &CanvasRenderingContext2d, stage: StageId, now_ms: f64) {
+    ctx.set_shadow_blur(0.0);
+    match stage {
+        StageId::NeonCyber => {
+            ctx.save();
+            ctx.set_fill_style_str("rgba(15, 23, 42, 0.92)");
+            ctx.set_stroke_style_str("#ff2a85");
+            ctx.set_shadow_color("#ff2a85");
+            ctx.set_shadow_blur(12.0);
+            ctx.set_line_width(2.0);
+            for obs in stage.obstacles() {
+                ctx.fill_rect(obs.x as f64, obs.y as f64, obs.w as f64, obs.h as f64);
+                ctx.stroke_rect(obs.x as f64, obs.y as f64, obs.w as f64, obs.h as f64);
+            }
+            ctx.restore();
+        }
+        StageId::Frontline1944 => {
+            for (idx, obs) in stage.obstacles().iter().enumerate() {
+                let ox = obs.x as f64;
+                let oy = obs.y as f64;
+                let ow = obs.w as f64;
+                let oh = obs.h as f64;
 
-    for obs in OBSTACLES {
-        ctx.fill_rect(obs.x as f64, obs.y as f64, obs.w as f64, obs.h as f64);
-        ctx.stroke_rect(obs.x as f64, obs.y as f64, obs.w as f64, obs.h as f64);
+                if idx == 0 || ow < 60.0 {
+                    // Cartoon Wooden Ammo Crates / Barricades
+                    ctx.set_fill_style_str("#9c6631");
+                    ctx.fill_rect(ox, oy, ow, oh);
+                    ctx.set_fill_style_str("#b77d42");
+                    ctx.fill_rect(ox + 4.0, oy + 4.0, ow - 8.0, 8.0);
+
+                    ctx.set_stroke_style_str("#69411b");
+                    ctx.set_line_width(2.5);
+                    ctx.begin_path();
+                    ctx.move_to(ox + 6.0, oy + 6.0);
+                    ctx.line_to(ox + ow - 6.0, oy + oh - 6.0);
+                    ctx.move_to(ox + ow - 6.0, oy + 6.0);
+                    ctx.line_to(ox + 6.0, oy + oh - 6.0);
+                    ctx.stroke();
+
+                    ctx.set_stroke_style_str("#181818");
+                    ctx.set_line_width(3.0);
+                    ctx.stroke_rect(ox, oy, ow, oh);
+                } else {
+                    // Cartoon Stacked Sandbag Barriers
+                    ctx.set_fill_style_str("#c9b382");
+                    ctx.fill_rect(ox, oy, ow, oh);
+                    ctx.set_fill_style_str("#ab9464");
+                    ctx.fill_rect(ox, oy + oh * 0.55, ow, oh * 0.45);
+
+                    ctx.set_stroke_style_str("#181818");
+                    ctx.set_line_width(2.5);
+                    ctx.stroke_rect(ox, oy, ow, oh);
+
+                    let seg = 35.0;
+                    let mut sx = ox + seg;
+                    while sx < ox + ow - 8.0 {
+                        ctx.begin_path();
+                        ctx.move_to(sx, oy);
+                        ctx.line_to(sx, oy + oh);
+                        ctx.stroke();
+                        sx += seg;
+                    }
+                }
+            }
+        }
+        StageId::ArcanePixel => {
+            let torch_flicker = ((now_ms * 0.01).sin() > 0.0) as i32;
+            for (idx, obs) in stage.obstacles().iter().enumerate() {
+                let ox = obs.x as f64;
+                let oy = obs.y as f64;
+                let ow = obs.w as f64;
+                let oh = obs.h as f64;
+
+                // 8-bit dungeon stone masonry wall
+                ctx.set_fill_style_str("#3d3559");
+                ctx.fill_rect(ox, oy, ow, oh);
+
+                // Top-left bevel highlight & bottom-right pixel shadow
+                ctx.set_fill_style_str("#6d6399");
+                ctx.fill_rect(ox, oy, ow, 4.0);
+                ctx.fill_rect(ox, oy, 4.0, oh);
+                ctx.set_fill_style_str("#1b162b");
+                ctx.fill_rect(ox, oy + oh - 4.0, ow, 4.0);
+                ctx.fill_rect(ox + ow - 4.0, oy, 4.0, oh);
+
+                // Pixel brick seams
+                ctx.set_fill_style_str("#29233d");
+                let mut bx = ox + 28.0;
+                while bx < ox + ow - 8.0 {
+                    ctx.fill_rect(bx, oy + 4.0, 4.0, oh - 8.0);
+                    bx += 32.0;
+                }
+                let mut by = oy + 24.0;
+                while by < oy + oh - 8.0 {
+                    ctx.fill_rect(ox + 4.0, by, ow - 8.0, 4.0);
+                    by += 28.0;
+                }
+
+                // Pixel outline
+                ctx.set_stroke_style_str("#0d0b14");
+                ctx.set_line_width(3.0);
+                ctx.stroke_rect(ox, oy, ow, oh);
+
+                // Pixel torches on vertical gate walls
+                if idx >= 4 {
+                    let tx = ox + ow * 0.5;
+                    let ty = oy + oh * 0.5;
+                    ctx.set_fill_style_str("#f97316");
+                    ctx.fill_rect(tx - 6.0, ty - 6.0, 12.0, 12.0);
+                    ctx.set_fill_style_str(if torch_flicker == 1 { "#fde047" } else { "#fb923c" });
+                    ctx.fill_rect(tx - 3.0, ty - 9.0, 6.0, 8.0);
+                }
+            }
+        }
     }
-    ctx.restore();
 }
 
 fn draw_pickups(ctx: &CanvasRenderingContext2d, pickups: &[PickupState], now_ms: f64) {
+    ctx.set_shadow_blur(0.0);
     for pk in pickups {
         let bob = (now_ms * 0.005 + pk.id as f64).sin() * 3.0;
         let px = pk.x as f64;
@@ -951,7 +1280,6 @@ fn draw_pickups(ctx: &CanvasRenderingContext2d, pickups: &[PickupState], now_ms:
                 let _ = ctx.arc(px, py, r, 0.0, PI * 2.0);
                 ctx.stroke();
 
-                // Inner bolt triangle/core
                 ctx.begin_path();
                 ctx.move_to(px + 2.0, py - 8.0);
                 ctx.line_to(px - 5.0, py + 1.0);
@@ -962,66 +1290,357 @@ fn draw_pickups(ctx: &CanvasRenderingContext2d, pickups: &[PickupState], now_ms:
                 ctx.close_path();
                 ctx.fill();
             }
+            PickupKind::PlasmaShield => {
+                // Cartoonist WW2 Armor Vest
+                ctx.set_fill_style_str("#3b82f6");
+                ctx.set_stroke_style_str("#181818");
+                ctx.set_line_width(2.6);
+                ctx.begin_path();
+                ctx.move_to(px - 10.0, py - 10.0);
+                ctx.line_to(px + 10.0, py - 10.0);
+                ctx.line_to(px + 12.0, py + 2.0);
+                ctx.line_to(px, py + 13.0);
+                ctx.line_to(px - 12.0, py + 2.0);
+                ctx.close_path();
+                ctx.fill();
+                ctx.stroke();
+
+                ctx.set_fill_style_str("#e2f1ff");
+                ctx.fill_rect(px - 2.0, py - 5.0, 4.0, 10.0);
+                ctx.fill_rect(px - 5.0, py - 2.0, 10.0, 4.0);
+            }
+            PickupKind::HyperCore => {
+                // Cartoonist WW2 Heavy MG Brass Ammo Box
+                ctx.set_fill_style_str("#d97706");
+                ctx.set_stroke_style_str("#181818");
+                ctx.set_line_width(2.6);
+                ctx.fill_rect(px - 12.0, py - 9.0, 24.0, 18.0);
+                ctx.stroke_rect(px - 12.0, py - 9.0, 24.0, 18.0);
+
+                ctx.set_fill_style_str("#fde047");
+                ctx.fill_rect(px - 8.0, py - 4.0, 4.0, 8.0);
+                ctx.fill_rect(px - 2.0, py - 4.0, 4.0, 8.0);
+                ctx.fill_rect(px + 4.0, py - 4.0, 4.0, 8.0);
+            }
+            PickupKind::PhaseBoost => {
+                // 8-bit Pixel Haste Potion
+                ctx.set_fill_style_str("#0d0b14");
+                ctx.fill_rect(px - 10.0, py - 12.0, 20.0, 24.0);
+                ctx.set_fill_style_str("#94a3b8");
+                ctx.fill_rect(px - 4.0, py - 12.0, 8.0, 4.0);
+                ctx.set_fill_style_str("#e2e8f0");
+                ctx.fill_rect(px - 6.0, py - 8.0, 12.0, 4.0);
+                ctx.set_fill_style_str("#39ff14");
+                ctx.fill_rect(px - 8.0, py - 4.0, 16.0, 12.0);
+                ctx.set_fill_style_str("#bbf7d0");
+                ctx.fill_rect(px - 6.0, py - 2.0, 4.0, 4.0);
+            }
+            PickupKind::Ricochet => {
+                // 8-bit Pixel Arcane Spellbook
+                ctx.set_fill_style_str("#0d0b14");
+                ctx.fill_rect(px - 11.0, py - 12.0, 22.0, 24.0);
+                ctx.set_fill_style_str("#7e22ce");
+                ctx.fill_rect(px - 9.0, py - 10.0, 18.0, 20.0);
+                ctx.set_fill_style_str("#facc15");
+                ctx.fill_rect(px - 9.0, py - 10.0, 4.0, 20.0);
+                ctx.set_fill_style_str("#e879f9");
+                ctx.fill_rect(px - 1.0, py - 4.0, 6.0, 8.0);
+            }
         }
         ctx.restore();
     }
 }
 
-fn draw_afterimages(ctx: &CanvasRenderingContext2d, afterimages: &[Afterimage]) {
+fn draw_afterimages(ctx: &CanvasRenderingContext2d, stage: StageId, afterimages: &[Afterimage]) {
+    ctx.set_shadow_blur(0.0);
     for img in afterimages {
         let alpha = (img.life / img.max_life).clamp(0.0, 1.0) * 0.45;
         ctx.save();
         ctx.set_global_alpha(alpha);
         ctx.set_stroke_style_str(&img.color);
         ctx.set_line_width(2.5);
-        ctx.begin_path();
-        let _ = ctx.arc(img.x, img.y, PLAYER_RADIUS as f64, 0.0, PI * 2.0);
-        ctx.stroke();
+        if stage == StageId::ArcanePixel {
+            let r = PLAYER_RADIUS as f64;
+            ctx.stroke_rect(img.x - r, img.y - r, r * 2.0, r * 2.0);
+        } else {
+            ctx.begin_path();
+            let _ = ctx.arc(img.x, img.y, PLAYER_RADIUS as f64, 0.0, PI * 2.0);
+            ctx.stroke();
+        }
         ctx.restore();
     }
 }
 
 fn draw_bullets(
     ctx: &CanvasRenderingContext2d,
+    stage: StageId,
     bullets: &[BulletState],
     render_bullets: &HashMap<u32, (f64, f64)>,
     prev_bullets: &HashMap<u32, (f64, f64)>,
 ) {
+    ctx.set_shadow_blur(0.0);
     for b in bullets {
         let (bx, by) = render_bullets
             .get(&b.id)
             .copied()
             .unwrap_or((b.x as f64, b.y as f64));
         let (px, py) = prev_bullets.get(&b.id).copied().unwrap_or((bx, by));
-
-        ctx.save();
-        ctx.set_shadow_color(&b.color);
-        ctx.set_shadow_blur(12.0);
-
-        // Laser streak trail
+        let br = b.radius as f64;
         let dx = bx - px;
         let dy = by - py;
-        if dx * dx + dy * dy > 1.0 {
-            ctx.set_stroke_style_str(&b.color);
-            ctx.set_line_width(3.2);
-            ctx.set_global_alpha(0.65);
-            ctx.begin_path();
-            ctx.move_to(bx - dx * 2.2, by - dy * 2.2);
-            ctx.line_to(bx, by);
-            ctx.stroke();
-            ctx.set_global_alpha(1.0);
-        }
 
-        ctx.set_fill_style_str(&b.color);
-        ctx.begin_path();
-        let _ = ctx.arc(bx, by, BULLET_RADIUS as f64, 0.0, PI * 2.0);
-        ctx.fill();
-        ctx.restore();
+        match stage {
+            StageId::NeonCyber => {
+                ctx.save();
+                ctx.set_shadow_color(&b.color);
+                ctx.set_shadow_blur(12.0);
+                if dx * dx + dy * dy > 1.0 {
+                    ctx.set_stroke_style_str(&b.color);
+                    ctx.set_line_width((br * 0.75).max(2.8));
+                    ctx.set_global_alpha(0.65);
+                    ctx.begin_path();
+                    ctx.move_to(bx - dx * 2.2, by - dy * 2.2);
+                    ctx.line_to(bx, by);
+                    ctx.stroke();
+                    ctx.set_global_alpha(1.0);
+                }
+                ctx.set_fill_style_str(&b.color);
+                ctx.begin_path();
+                let _ = ctx.arc(bx, by, br, 0.0, PI * 2.0);
+                ctx.fill();
+                ctx.restore();
+            }
+            StageId::Frontline1944 => {
+                // Cartoon brass/tracer bullet with bold comic outline & smoke puff trail
+                ctx.save();
+                if dx * dx + dy * dy > 1.0 {
+                    ctx.set_fill_style_str("rgba(226, 232, 240, 0.5)");
+                    ctx.begin_path();
+                    let _ = ctx.arc(bx - dx * 1.5, by - dy * 1.5, br * 0.85, 0.0, PI * 2.0);
+                    ctx.fill();
+                }
+                ctx.set_fill_style_str(if br > 6.0 { "#ff5722" } else { "#f59e0b" });
+                ctx.set_stroke_style_str("#181818");
+                ctx.set_line_width(1.8);
+                ctx.begin_path();
+                let _ = ctx.arc(bx, by, br + 0.5, 0.0, PI * 2.0);
+                ctx.fill();
+                ctx.stroke();
+                ctx.restore();
+            }
+            StageId::ArcanePixel => {
+                // 8-bit square pixel fireball / magic bolt
+                let s = (br * 1.5).round().max(6.0);
+                ctx.save();
+                ctx.set_fill_style_str(&b.color);
+                ctx.fill_rect(bx - s, by - s * 0.5, s * 2.0, s);
+                ctx.fill_rect(bx - s * 0.5, by - s, s, s * 2.0);
+                ctx.set_fill_style_str("#fff3b0");
+                ctx.fill_rect(bx - s * 0.45, by - s * 0.45, s * 0.9, s * 0.9);
+                if dx * dx + dy * dy > 1.0 {
+                    ctx.set_fill_style_str(&b.color);
+                    ctx.fill_rect(bx - dx * 1.8 - 2.0, by - dy * 1.8 - 2.0, 4.0, 4.0);
+                }
+                ctx.restore();
+            }
+        }
     }
+}
+
+fn draw_drone_neon(
+    ctx: &CanvasRenderingContext2d,
+    p: &PlayerState,
+    px: f64,
+    py: f64,
+    angle: f64,
+    my_id: Option<u32>,
+) {
+    let r = PLAYER_RADIUS as f64;
+    ctx.save();
+    ctx.set_shadow_color(&p.color);
+    ctx.set_shadow_blur(16.0);
+
+    let barrel_color = if p.rapid_fire_secs > 0.0 {
+        "#ffbe0b"
+    } else {
+        &p.color
+    };
+
+    ctx.save();
+    let _ = ctx.translate(px, py);
+    let _ = ctx.rotate(angle);
+    ctx.set_fill_style_str(barrel_color);
+    ctx.fill_rect(4.0, -4.0, r + 8.0, 8.0);
+    ctx.restore();
+
+    ctx.set_fill_style_str("#090f24");
+    ctx.set_stroke_style_str(&p.color);
+    ctx.set_line_width(3.0);
+    ctx.begin_path();
+    let _ = ctx.arc(px, py, r, 0.0, PI * 2.0);
+    ctx.fill();
+    ctx.stroke();
+
+    if p.hit_flash_secs > 0.0 {
+        ctx.set_fill_style_str("rgba(255, 255, 255, 0.78)");
+        ctx.begin_path();
+        let _ = ctx.arc(px, py, r - 2.0, 0.0, PI * 2.0);
+        ctx.fill();
+    } else if p.is_bot {
+        ctx.save();
+        let _ = ctx.translate(px, py);
+        let _ = ctx.rotate(PI * 0.25);
+        ctx.set_stroke_style_str(&p.color);
+        ctx.set_line_width(1.8);
+        ctx.stroke_rect(-4.5, -4.5, 9.0, 9.0);
+        ctx.restore();
+    } else if Some(p.id) == my_id {
+        ctx.set_fill_style_str("#ffffff");
+        ctx.begin_path();
+        let _ = ctx.arc(px, py, 4.5, 0.0, PI * 2.0);
+        ctx.fill();
+    }
+    ctx.restore();
+}
+
+fn draw_soldier_ww2(
+    ctx: &CanvasRenderingContext2d,
+    p: &PlayerState,
+    px: f64,
+    py: f64,
+    angle: f64,
+    my_id: Option<u32>,
+) {
+    let r = PLAYER_RADIUS as f64;
+    ctx.save();
+    ctx.set_shadow_blur(0.0);
+    let _ = ctx.translate(px, py);
+    let _ = ctx.rotate(angle);
+
+    // Uniform shoulders (olive drab + squad color shoulder patches)
+    ctx.set_fill_style_str("#4b5b37");
+    ctx.set_stroke_style_str("#181818");
+    ctx.set_line_width(2.5);
+    ctx.begin_path();
+    let _ = ctx.arc(0.0, 0.0, r, 0.0, PI * 2.0);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.set_fill_style_str(&p.color);
+    ctx.fill_rect(-5.0, -r + 2.0, 10.0, 5.0);
+    ctx.fill_rect(-5.0, r - 7.0, 10.0, 5.0);
+
+    // WW2 Rifle / Thompson SMG (wooden stock + steel barrel + optional Heavy MG drum)
+    ctx.set_fill_style_str("#8b5a2b");
+    ctx.set_stroke_style_str("#181818");
+    ctx.set_line_width(1.8);
+    ctx.fill_rect(2.0, -3.5, 11.0, 7.0);
+    ctx.stroke_rect(2.0, -3.5, 11.0, 7.0);
+
+    if p.hyper_core_secs > 0.0 {
+        // Heavy MG drum & thick barrel
+        ctx.set_fill_style_str("#272b30");
+        ctx.fill_rect(12.0, -3.5, r + 4.0, 7.0);
+        ctx.stroke_rect(12.0, -3.5, r + 4.0, 7.0);
+        ctx.set_fill_style_str("#d97706");
+        ctx.begin_path();
+        let _ = ctx.arc(14.0, 5.0, 5.0, 0.0, PI * 2.0);
+        ctx.fill();
+        ctx.stroke();
+    } else {
+        ctx.set_fill_style_str("#272b30");
+        ctx.fill_rect(12.0, -2.5, r + 2.0, 5.0);
+        ctx.stroke_rect(12.0, -2.5, r + 2.0, 5.0);
+    }
+
+    // Round WW2 Steel Helmet with comic highlight
+    ctx.set_fill_style_str(if p.hit_flash_secs > 0.0 {
+        "#ffffff"
+    } else {
+        "#3a4829"
+    });
+    ctx.set_stroke_style_str("#181818");
+    ctx.set_line_width(2.5);
+    ctx.begin_path();
+    let _ = ctx.arc(0.0, 0.0, r * 0.72, 0.0, PI * 2.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Comic helmet highlight arc
+    ctx.set_stroke_style_str("#84a962");
+    ctx.set_line_width(2.0);
+    ctx.begin_path();
+    let _ = ctx.arc(0.0, 0.0, r * 0.48, -2.3, -1.0);
+    ctx.stroke();
+
+    if !p.is_bot && Some(p.id) == my_id {
+        ctx.set_fill_style_str("#fde047");
+        ctx.fill_rect(-2.5, -2.5, 5.0, 5.0);
+    }
+    ctx.restore();
+}
+
+fn draw_mage_pixel(
+    ctx: &CanvasRenderingContext2d,
+    p: &PlayerState,
+    px: f64,
+    py: f64,
+    angle: f64,
+    my_id: Option<u32>,
+) {
+    let r = PLAYER_RADIUS as f64;
+    ctx.save();
+    ctx.set_shadow_blur(0.0);
+    let _ = ctx.translate(px, py);
+    let _ = ctx.rotate(angle);
+
+    // 8-bit pixel dark outline + wizard robe shoulders
+    ctx.set_fill_style_str("#0d0b14");
+    ctx.fill_rect(-r, -r, r * 2.0, r * 2.0);
+
+    ctx.set_fill_style_str(if p.hit_flash_secs > 0.0 {
+        "#ffffff"
+    } else {
+        &p.color
+    });
+    ctx.fill_rect(-r + 3.0, -r + 3.0, r * 2.0 - 6.0, r * 2.0 - 6.0);
+
+    // Pixel Wooden Staff & Arcane Crystal
+    ctx.set_fill_style_str("#0d0b14");
+    ctx.fill_rect(4.0, 5.0, r + 10.0, 6.0);
+    ctx.set_fill_style_str("#7c4d2b");
+    ctx.fill_rect(6.0, 6.0, r + 4.0, 4.0);
+
+    let crystal_color = if p.ricochet_secs > 0.0 {
+        "#e879f9"
+    } else {
+        "#fde047"
+    };
+    ctx.set_fill_style_str(crystal_color);
+    ctx.fill_rect(r + 6.0, 3.0, 8.0, 10.0);
+    ctx.set_fill_style_str("#ffffff");
+    ctx.fill_rect(r + 8.0, 5.0, 4.0, 4.0);
+
+    // Pointed Pixel Wizard Hat + gold pixel band
+    ctx.set_fill_style_str("#251c3d");
+    ctx.fill_rect(-12.0, -12.0, 24.0, 24.0);
+    ctx.set_fill_style_str("#facc15");
+    ctx.fill_rect(-8.0, -8.0, 16.0, 16.0);
+    ctx.set_fill_style_str("#3b2d63");
+    ctx.fill_rect(-6.0, -6.0, 12.0, 12.0);
+    ctx.set_fill_style_str("#56418f");
+    ctx.fill_rect(-3.0, -3.0, 6.0, 6.0);
+
+    if !p.is_bot && Some(p.id) == my_id {
+        ctx.set_fill_style_str("#ffffff");
+        ctx.fill_rect(-2.0, -2.0, 4.0, 4.0);
+    }
+    ctx.restore();
 }
 
 fn draw_players(
     ctx: &CanvasRenderingContext2d,
+    stage: StageId,
     players: &[PlayerState],
     render_players: &HashMap<u32, RenderPlayer>,
     my_id: Option<u32>,
@@ -1041,19 +1660,21 @@ fn draw_players(
         let py = rp.y;
         let r = PLAYER_RADIUS as f64;
 
-        ctx.save();
-        ctx.set_shadow_color(&p.color);
-        ctx.set_shadow_blur(16.0);
-
-        // Overclock rotating golden aura
-        if p.rapid_fire_secs > 0.0 {
+        // Active buff auras
+        if p.rapid_fire_secs > 0.0 || p.hyper_core_secs > 0.0 || p.ricochet_secs > 0.0 {
+            let aura_color = if p.hyper_core_secs > 0.0 {
+                "#ff4500"
+            } else if p.rapid_fire_secs > 0.0 {
+                "#ffbe0b"
+            } else {
+                "#c084fc"
+            };
             ctx.save();
+            ctx.set_shadow_blur(0.0);
             let _ = ctx.translate(px, py);
             let _ = ctx.rotate(now_ms * 0.005);
-            ctx.set_stroke_style_str("#ffbe0b");
-            ctx.set_shadow_color("#ffbe0b");
-            ctx.set_shadow_blur(12.0);
-            ctx.set_line_width(2.0);
+            ctx.set_stroke_style_str(aura_color);
+            ctx.set_line_width(2.2);
             for k in 0..4 {
                 let start = k as f64 * (PI * 0.5) + 0.15;
                 ctx.begin_path();
@@ -1063,125 +1684,160 @@ fn draw_players(
             ctx.restore();
         }
 
-        // Turret barrel
-        ctx.save();
-        let _ = ctx.translate(px, py);
-        let _ = ctx.rotate(rp.angle);
-        ctx.set_fill_style_str(if p.rapid_fire_secs > 0.0 {
-            "#ffbe0b"
-        } else {
-            &p.color
-        });
-        ctx.fill_rect(4.0, -4.0, r + 8.0, 8.0);
-        ctx.restore();
-
-        // Outer neon ring & dark core
-        ctx.set_fill_style_str("#090f24");
-        ctx.set_stroke_style_str(&p.color);
-        ctx.set_line_width(3.0);
-        ctx.begin_path();
-        let _ = ctx.arc(px, py, r, 0.0, PI * 2.0);
-        ctx.fill();
-        ctx.stroke();
-
-        // Hit flash white overlay
-        if p.hit_flash_secs > 0.0 {
-            ctx.set_fill_style_str("rgba(255, 255, 255, 0.78)");
-            ctx.begin_path();
-            let _ = ctx.arc(px, py, r - 1.0, 0.0, PI * 2.0);
-            ctx.fill();
-        } else if p.is_bot {
+        if p.phase_boost_secs > 0.0 {
             ctx.save();
-            let _ = ctx.translate(px, py);
-            let _ = ctx.rotate(PI * 0.25);
-            ctx.set_stroke_style_str(&p.color);
-            ctx.set_line_width(1.8);
-            ctx.stroke_rect(-5.0, -5.0, 10.0, 10.0);
+            ctx.set_shadow_blur(0.0);
+            ctx.set_stroke_style_str("rgba(57, 255, 20, 0.8)");
+            ctx.set_line_width(2.0);
+            ctx.stroke_rect(px - r - 6.0, py - r - 6.0, (r + 6.0) * 2.0, (r + 6.0) * 2.0);
             ctx.restore();
-        } else if Some(p.id) == my_id {
-            ctx.set_fill_style_str("#ffffff");
-            ctx.begin_path();
-            let _ = ctx.arc(px, py, 5.0, 0.0, PI * 2.0);
-            ctx.fill();
         }
 
-        // Spawn Shield ring
-        if p.shield_secs > 0.0 {
-            let pulse = 0.45 + 0.35 * (now_ms * 0.012).sin();
-            ctx.set_stroke_style_str(&format!("rgba(0, 245, 255, {pulse:.2})"));
-            ctx.set_shadow_color("#00f5ff");
-            ctx.set_shadow_blur(10.0);
-            ctx.set_line_width(2.2);
+        match stage {
+            StageId::NeonCyber => draw_drone_neon(ctx, p, px, py, rp.angle, my_id),
+            StageId::Frontline1944 => draw_soldier_ww2(ctx, p, px, py, rp.angle, my_id),
+            StageId::ArcanePixel => draw_mage_pixel(ctx, p, px, py, rp.angle, my_id),
+        }
+
+        // Spawn Shield or Armor/Plasma Shield ring
+        if p.shield_secs > 0.0 || p.plasma_shield > 0 {
+            ctx.save();
+            let pulse = if p.shield_secs > 0.0 {
+                0.45 + 0.35 * (now_ms * 0.012).sin()
+            } else {
+                0.7
+            };
+            let shield_col = if stage == StageId::Frontline1944 {
+                format!("rgba(59, 130, 246, {pulse:.2})")
+            } else {
+                format!("rgba(0, 245, 255, {pulse:.2})")
+            };
+            ctx.set_stroke_style_str(&shield_col);
+            ctx.set_shadow_blur(if stage == StageId::NeonCyber { 10.0 } else { 0.0 });
+            ctx.set_line_width(2.4);
             ctx.begin_path();
             let _ = ctx.arc(px, py, r + 8.0, 0.0, PI * 2.0);
             ctx.stroke();
+            ctx.restore();
         }
-        ctx.restore();
 
-        // Name pill & HP bar above player
+        // Name pill & HP + Armor bar above player
         ctx.save();
+        ctx.set_shadow_blur(0.0);
         ctx.set_font("bold 13px monospace");
         ctx.set_text_align("center");
 
+        let display_label = if p.weapon_level > 1 {
+            format!("{} [L{}]", p.name, p.weapon_level)
+        } else {
+            p.name.clone()
+        };
         let text_w = ctx
-            .measure_text(&p.name)
+            .measure_text(&display_label)
             .map(|m| m.width())
-            .unwrap_or((p.name.chars().count() as f64) * 8.0);
-        let pill_w = (text_w + 14.0).max(46.0);
+            .unwrap_or((display_label.chars().count() as f64) * 8.0);
+        let pill_w = (text_w + 14.0).max(48.0);
         let pill_h = 18.0;
         let pill_x = px - pill_w * 0.5;
-        let pill_y = py - r - 34.0;
+        let pill_y = py - r - 38.0;
 
-        ctx.set_fill_style_str("rgba(5, 10, 24, 0.84)");
+        ctx.set_fill_style_str("rgba(5, 10, 24, 0.86)");
         ctx.fill_rect(pill_x, pill_y, pill_w, pill_h);
-        ctx.set_stroke_style_str(&p.color);
-        ctx.set_line_width(1.0);
+        ctx.set_stroke_style_str(if stage == StageId::Frontline1944 {
+            "#181818"
+        } else {
+            &p.color
+        });
+        ctx.set_line_width(if stage == StageId::Frontline1944 { 2.0 } else { 1.0 });
         ctx.stroke_rect(pill_x, pill_y, pill_w, pill_h);
 
         ctx.set_fill_style_str(if p.is_bot { "#cbd5e1" } else { "#ffffff" });
-        let _ = ctx.fill_text(&p.name, px, pill_y + 13.0);
+        let _ = ctx.fill_text(&display_label, px, pill_y + 13.0);
 
-        let bar_w = 44.0;
-        let bar_h = 5.0;
+        let bar_w = 54.0;
+        let bar_h = 7.0;
         let hp_ratio = (p.hp as f64 / MAX_HP as f64).clamp(0.0, 1.0);
-        ctx.set_fill_style_str("rgba(15, 23, 42, 0.85)");
-        ctx.fill_rect(px - bar_w * 0.5, py - r - 11.0, bar_w, bar_h);
-        ctx.set_fill_style_str(&p.color);
-        ctx.fill_rect(px - bar_w * 0.5, py - r - 11.0, bar_w * hp_ratio, bar_h);
+        let hp_color = if hp_ratio > 0.55 {
+            "#39ff14"
+        } else if hp_ratio > 0.25 {
+            "#facc15"
+        } else {
+            "#ff2a55"
+        };
+        ctx.set_fill_style_str("rgba(15, 23, 42, 0.92)");
+        ctx.fill_rect(px - bar_w * 0.5, py - r - 14.0, bar_w, bar_h);
+        ctx.set_fill_style_str(hp_color);
+        ctx.fill_rect(px - bar_w * 0.5, py - r - 14.0, bar_w * hp_ratio, bar_h);
+        ctx.set_stroke_style_str("#090f24");
+        ctx.set_line_width(1.0);
+        ctx.stroke_rect(px - bar_w * 0.5, py - r - 14.0, bar_w, bar_h);
+
+        if p.plasma_shield > 0 {
+            let shield_ratio =
+                (p.plasma_shield as f64 / PLASMA_SHIELD_AMOUNT as f64).clamp(0.0, 1.0);
+            ctx.set_fill_style_str("#3b82f6");
+            ctx.fill_rect(px - bar_w * 0.5, py - r - 18.0, bar_w * shield_ratio, 3.0);
+        }
         ctx.restore();
     }
 }
 
 fn draw_effects(
     ctx: &CanvasRenderingContext2d,
+    stage: StageId,
     particles: &[Particle],
     rings: &[ShockwaveRing],
     floating_texts: &[FloatingText],
 ) {
+    ctx.set_shadow_blur(0.0);
     for ring in rings {
         let alpha = (ring.life / ring.max_life).clamp(0.0, 1.0);
         ctx.save();
         ctx.set_global_alpha(alpha);
         ctx.set_stroke_style_str(&ring.color);
-        ctx.set_shadow_color(&ring.color);
-        ctx.set_shadow_blur(10.0);
+        if stage == StageId::NeonCyber {
+            ctx.set_shadow_color(&ring.color);
+            ctx.set_shadow_blur(10.0);
+        }
         ctx.set_line_width(2.6);
-        ctx.begin_path();
-        let _ = ctx.arc(ring.x, ring.y, ring.radius, 0.0, PI * 2.0);
-        ctx.stroke();
+        if stage == StageId::ArcanePixel {
+            let r = ring.radius.round();
+            ctx.stroke_rect(ring.x - r, ring.y - r, r * 2.0, r * 2.0);
+        } else {
+            ctx.begin_path();
+            let _ = ctx.arc(ring.x, ring.y, ring.radius, 0.0, PI * 2.0);
+            ctx.stroke();
+        }
         ctx.restore();
     }
 
     for p in particles {
         let alpha = (p.life / p.max_life).clamp(0.0, 1.0);
+        let sz = p.radius * (0.4 + 0.6 * alpha);
         ctx.save();
         ctx.set_global_alpha(alpha);
         ctx.set_fill_style_str(&p.color);
-        ctx.set_shadow_color(&p.color);
-        ctx.set_shadow_blur(8.0);
-        ctx.begin_path();
-        let _ = ctx.arc(p.x, p.y, p.radius * (0.4 + 0.6 * alpha), 0.0, PI * 2.0);
-        ctx.fill();
+        match stage {
+            StageId::NeonCyber => {
+                ctx.set_shadow_color(&p.color);
+                ctx.set_shadow_blur(8.0);
+                ctx.begin_path();
+                let _ = ctx.arc(p.x, p.y, sz, 0.0, PI * 2.0);
+                ctx.fill();
+            }
+            StageId::Frontline1944 => {
+                ctx.set_stroke_style_str("#181818");
+                ctx.set_line_width(1.2);
+                ctx.begin_path();
+                let _ = ctx.arc(p.x, p.y, sz + 0.8, 0.0, PI * 2.0);
+                ctx.fill();
+                ctx.stroke();
+            }
+            StageId::ArcanePixel => {
+                let px_sz = (sz * 2.0).round().max(4.0);
+                ctx.fill_rect(p.x - px_sz * 0.5, p.y - px_sz * 0.5, px_sz, px_sz);
+            }
+        }
         ctx.restore();
     }
 
@@ -1191,9 +1847,15 @@ fn draw_effects(
         ctx.set_global_alpha(alpha);
         ctx.set_font("bold 14px monospace");
         ctx.set_text_align("center");
+        if stage == StageId::Frontline1944 {
+            ctx.set_stroke_style_str("#181818");
+            ctx.set_line_width(3.0);
+            let _ = ctx.stroke_text(&ft.text, ft.x, ft.y);
+        } else if stage == StageId::NeonCyber {
+            ctx.set_shadow_color(&ft.color);
+            ctx.set_shadow_blur(8.0);
+        }
         ctx.set_fill_style_str(&ft.color);
-        ctx.set_shadow_color(&ft.color);
-        ctx.set_shadow_blur(8.0);
         let _ = ctx.fill_text(&ft.text, ft.x, ft.y);
         ctx.restore();
     }
@@ -1212,39 +1874,113 @@ fn draw_damage_vignette(ctx: &CanvasRenderingContext2d, w: f64, h: f64, intensit
     ctx.restore();
 }
 
-fn draw_crosshair(ctx: &CanvasRenderingContext2d, mx: f64, my: f64) {
+fn draw_crosshair(ctx: &CanvasRenderingContext2d, mx: f64, my: f64, stage: StageId) {
     ctx.save();
-    ctx.set_stroke_style_str("#00f5ff");
-    ctx.set_shadow_color("#00f5ff");
-    ctx.set_shadow_blur(8.0);
-    ctx.set_line_width(1.6);
+    ctx.set_shadow_blur(0.0);
+    match stage {
+        StageId::NeonCyber => {
+            ctx.set_stroke_style_str("#00f5ff");
+            ctx.set_shadow_color("#00f5ff");
+            ctx.set_shadow_blur(8.0);
+            ctx.set_line_width(1.6);
+            ctx.begin_path();
+            let _ = ctx.arc(mx, my, 10.0, 0.0, PI * 2.0);
+            ctx.move_to(mx - 15.0, my);
+            ctx.line_to(mx - 6.0, my);
+            ctx.move_to(mx + 6.0, my);
+            ctx.line_to(mx + 15.0, my);
+            ctx.move_to(mx, my - 15.0);
+            ctx.line_to(mx, my - 6.0);
+            ctx.move_to(mx, my + 6.0);
+            ctx.line_to(mx, my + 15.0);
+            ctx.stroke();
+        }
+        StageId::Frontline1944 => {
+            ctx.set_stroke_style_str("#181818");
+            ctx.set_line_width(3.6);
+            ctx.begin_path();
+            let _ = ctx.arc(mx, my, 10.0, 0.0, PI * 2.0);
+            ctx.move_to(mx - 15.0, my);
+            ctx.line_to(mx + 15.0, my);
+            ctx.move_to(mx, my - 15.0);
+            ctx.line_to(mx, my + 15.0);
+            ctx.stroke();
 
-    ctx.begin_path();
-    let _ = ctx.arc(mx, my, 10.0, 0.0, PI * 2.0);
-    ctx.move_to(mx - 15.0, my);
-    ctx.line_to(mx - 6.0, my);
-    ctx.move_to(mx + 6.0, my);
-    ctx.line_to(mx + 15.0, my);
-    ctx.move_to(mx, my - 15.0);
-    ctx.line_to(mx, my - 6.0);
-    ctx.move_to(mx, my + 6.0);
-    ctx.line_to(mx, my + 15.0);
-    ctx.stroke();
+            ctx.set_stroke_style_str("#fde047");
+            ctx.set_line_width(1.6);
+            ctx.stroke();
+        }
+        StageId::ArcanePixel => {
+            ctx.set_fill_style_str("#0d0b14");
+            ctx.fill_rect(mx - 10.0, my - 10.0, 20.0, 20.0);
+            ctx.set_stroke_style_str("#facc15");
+            ctx.set_line_width(2.0);
+            ctx.stroke_rect(mx - 8.0, my - 8.0, 16.0, 16.0);
+            ctx.set_fill_style_str("#facc15");
+            ctx.fill_rect(mx - 2.0, my - 2.0, 4.0, 4.0);
+        }
+    }
     ctx.restore();
 }
 
-fn update_hud(doc: &Document, my_player: Option<&PlayerState>) {
+fn update_hud(doc: &Document, my_player: Option<&PlayerState>, stage: StageId) {
+    if let Some(stage_el) = doc.get_element_by_id("hud-stage") {
+        stage_el.set_text_content(Some(stage.display_name()));
+    }
     if let Some(p) = my_player {
         if let Some(name_el) = doc.get_element_by_id("hud-name") {
             name_el.set_text_content(Some(&p.name));
         }
         if let Some(hp_el) = doc.get_element_by_id("hud-hp") {
-            let text = if p.alive {
-                format!("{} / {}", p.hp, MAX_HP)
-            } else {
+            let text = if !p.alive {
                 "REBOOTING...".to_string()
+            } else if p.plasma_shield > 0 {
+                format!("{} + {} ARMOR", p.hp, p.plasma_shield)
+            } else {
+                format!("{} / {}", p.hp, MAX_HP)
             };
             hp_el.set_text_content(Some(&text));
+        }
+
+        let hp_ratio = if p.alive {
+            (p.hp as f64 / MAX_HP as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if let Some(fill_el) = doc
+            .get_element_by_id("hud-hp-fill")
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+        {
+            let pct = format!("{:.1}%", hp_ratio * 100.0);
+            let color = if hp_ratio > 0.55 {
+                "#39ff14"
+            } else if hp_ratio > 0.25 {
+                "#facc15"
+            } else {
+                "#ff2a55"
+            };
+            let _ = fill_el.style().set_property("width", &pct);
+            let _ = fill_el.style().set_property("background-color", color);
+        }
+        if let Some(shield_el) = doc
+            .get_element_by_id("hud-shield-fill")
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+        {
+            let sh_ratio = if p.alive {
+                (p.plasma_shield as f64 / PLASMA_SHIELD_AMOUNT as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let _ = shield_el
+                .style()
+                .set_property("width", &format!("{:.1}%", sh_ratio * 100.0));
+        }
+        if let Some(weapon_el) = doc.get_element_by_id("hud-weapon") {
+            let w_text = match next_upgrade_score(p.weapon_level) {
+                Some(req) => format!("LV.{} ({}/{})", p.weapon_level, p.score, req),
+                None => "LV.4 MAX".to_string(),
+            };
+            weapon_el.set_text_content(Some(&w_text));
         }
         if let Some(score_el) = doc.get_element_by_id("hud-score") {
             score_el.set_text_content(Some(&p.score.to_string()));
@@ -1428,27 +2164,38 @@ fn render_frame(
     };
 
     let s = state.borrow();
+    let stage = if s.joined {
+        s.current_stage
+    } else {
+        s.selected_stage
+    };
     let offset_x = w_f * 0.5 - s.camera_x + shake_x;
     let offset_y = h_f * 0.5 - s.camera_y + shake_y;
 
-    ctx.set_fill_style_str("#050811");
+    let bg_color = match stage {
+        StageId::NeonCyber => "#050811",
+        StageId::Frontline1944 => "#323a25",
+        StageId::ArcanePixel => "#0f0c18",
+    };
+    ctx.set_shadow_blur(0.0);
+    ctx.set_fill_style_str(bg_color);
     ctx.fill_rect(0.0, 0.0, w_f, h_f);
 
     ctx.save();
     let _ = ctx.translate(offset_x, offset_y);
-    draw_arena_grid(ctx);
-    draw_obstacles(ctx);
+    draw_arena_floor(ctx, stage);
+    draw_obstacles(ctx, stage, now_ms);
     draw_pickups(ctx, &s.pickups, now_ms);
-    draw_afterimages(ctx, &s.afterimages);
-    draw_bullets(ctx, &s.bullets, &s.render_bullets, &s.prev_bullets);
-    draw_players(ctx, &s.players, &s.render_players, s.my_id, now_ms);
-    draw_effects(ctx, &s.particles, &s.rings, &s.floating_texts);
+    draw_afterimages(ctx, stage, &s.afterimages);
+    draw_bullets(ctx, stage, &s.bullets, &s.render_bullets, &s.prev_bullets);
+    draw_players(ctx, stage, &s.players, &s.render_players, s.my_id, now_ms);
+    draw_effects(ctx, stage, &s.particles, &s.rings, &s.floating_texts);
     ctx.restore();
 
     draw_damage_vignette(ctx, w_f, h_f, s.damage_vignette);
 
     let my_player = s.players.iter().find(|p| Some(p.id) == s.my_id);
-    update_hud(doc, my_player);
+    update_hud(doc, my_player, stage);
 
     if let Some(p) = my_player {
         if !p.alive && s.joined {
@@ -1464,7 +2211,7 @@ fn render_frame(
     }
 
     if s.joined {
-        draw_crosshair(ctx, s.mouse_x, s.mouse_y);
+        draw_crosshair(ctx, s.mouse_x, s.mouse_y, stage);
     }
 }
 

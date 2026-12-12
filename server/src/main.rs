@@ -10,67 +10,97 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use shared::{
-    circle_rect_overlap, has_line_of_sight, resolve_circle_obstacles, sanitize_nickname,
-    BulletState, ClientMsg,
-    EffectEvent, EffectKind, KillEvent, PickupKind, PickupState, PlayerInput, PlayerState,
-    ServerMsg, ARENA_HEIGHT, ARENA_WIDTH, BOT_FIRE_COOLDOWN_SECS, BULLET_DAMAGE, BULLET_RADIUS,
-    BULLET_SPEED, DASH_COOLDOWN_SECS, DASH_DURATION_SECS, DASH_SPEED, FIRE_COOLDOWN_SECS,
-    HEAL_AMOUNT, MAX_HP, OBSTACLES, OVERCLOCK_DURATION_SECS, OVERCLOCK_FIRE_COOLDOWN_SECS,
-    PICKUP_RADIUS, PLAYER_RADIUS, PLAYER_SPEED, SERVER_TICK_HZ, SPAWN_SHIELD_SECS,
+    circle_rect_overlap, has_line_of_sight_for_stage, resolve_circle_obstacles_for_stage,
+    sanitize_nickname, weapon_level_for_score, BulletState, ClientMsg, EffectEvent, EffectKind,
+    KillEvent, PickupKind, PickupState, PlayerInput, PlayerState, ServerMsg, StageId, ALL_STAGES,
+    ARENA_HEIGHT, ARENA_WIDTH, BOT_FIRE_COOLDOWN_SECS, BULLET_RADIUS, BULLET_SPEED,
+    DASH_COOLDOWN_SECS, DASH_DURATION_SECS, DASH_SPEED, FIRE_COOLDOWN_SECS, HEAL_AMOUNT,
+    HYPER_CORE_BULLET_RADIUS, HYPER_CORE_DURATION_SECS, MAX_HP, OVERCLOCK_DURATION_SECS,
+    PHASE_BOOST_DURATION_SECS, PHASE_BOOST_SPEED_MULT, PICKUP_RADIUS, PLASMA_SHIELD_AMOUNT,
+    PLAYER_RADIUS, PLAYER_SPEED, RICOCHET_DURATION_SECS, SERVER_TICK_HZ, SPAWN_SHIELD_SECS,
     TARGET_MIN_COMBATANTS,
 };
 use std::{
     collections::HashMap,
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
 use tower_http::services::ServeDir;
 use tracing::{info, warn};
 
-const NEON_COLORS: &[&str] = &[
-    "#00f5ff", "#ff2a85", "#a855f7", "#39ff14", "#ffbe0b", "#ff5e3a",
-];
-
-const BOT_NAMES: &[&str] = &[
-    "[BOT] VEX",
-    "[BOT] NYX",
-    "[BOT] KORA",
-    "[BOT] ZERO",
-    "[BOT] HEX",
-    "[BOT] RIFT",
-];
-
-const SPAWN_POINTS: &[(f32, f32)] = &[
-    (160.0, 160.0),
-    (1440.0, 160.0),
-    (160.0, 840.0),
-    (1440.0, 840.0),
-    (800.0, 500.0),
-    (520.0, 500.0),
-    (1080.0, 500.0),
-    (800.0, 120.0),
-    (800.0, 880.0),
-];
-
-const PICKUP_SPAWN_POINTS: &[(f32, f32)] = &[
-    (800.0, 500.0),
-    (480.0, 260.0),
-    (1120.0, 260.0),
-    (480.0, 740.0),
-    (1120.0, 740.0),
-    (800.0, 120.0),
-    (800.0, 880.0),
-];
-
 const RESPAWN_DELAY_SECS: f32 = 2.5;
-const BULLET_MAX_LIFETIME_SECS: f32 = 2.2;
+const BULLET_MAX_LIFETIME_SECS: f32 = 3.0;
 const KILL_FEED_TTL_SECS: f32 = 5.0;
 const KILL_FEED_MAX_LEN: usize = 4;
 const PICKUP_SPAWN_INTERVAL_SECS: f32 = 7.0;
 const MAX_ACTIVE_PICKUPS: usize = 3;
+
+fn stage_colors(stage: StageId) -> &'static [&'static str] {
+    match stage {
+        StageId::NeonCyber => &[
+            "#00f5ff", "#ff2a85", "#a855f7", "#39ff14", "#ffbe0b", "#38bdf8",
+        ],
+        StageId::Frontline1944 => &[
+            "#e63946", "#f4a261", "#457b9d", "#e9c46a", "#2a9d8f", "#d62828",
+        ],
+        StageId::ArcanePixel => &[
+            "#a855f7", "#ef4444", "#22c55e", "#3b82f6", "#eab308", "#ec4899",
+        ],
+    }
+}
+
+fn stage_bot_names(stage: StageId) -> &'static [&'static str] {
+    match stage {
+        StageId::NeonCyber => &[
+            "[BOT] VEX",
+            "[BOT] NYX",
+            "[BOT] KORA",
+            "[BOT] ZERO",
+            "[BOT] HEX",
+            "[BOT] RIFT",
+        ],
+        StageId::Frontline1944 => &[
+            "[BOT] SGT. MILLER",
+            "[BOT] PVT. HANS",
+            "[BOT] CPL. IVAN",
+            "[BOT] SGT. JACK",
+            "[BOT] LT. OTTO",
+            "[BOT] PVT. REX",
+        ],
+        StageId::ArcanePixel => &[
+            "[BOT] ALDRIC",
+            "[BOT] PYROMANCER",
+            "[BOT] RUNEKEEPER",
+            "[BOT] ARCHMAGE",
+            "[BOT] WARLOCK",
+            "[BOT] ELDER",
+        ],
+    }
+}
+
+fn stage_pickup_pair(stage: StageId) -> (PickupKind, PickupKind) {
+    match stage {
+        StageId::NeonCyber => (PickupKind::Heal, PickupKind::Overclock),
+        StageId::Frontline1944 => (PickupKind::PlasmaShield, PickupKind::HyperCore),
+        StageId::ArcanePixel => (PickupKind::PhaseBoost, PickupKind::Ricochet),
+    }
+}
+
+fn weapon_pattern(level: u8) -> (&'static [f32], i32, f32, f32) {
+    match level {
+        1 => (&[0.0], 22, FIRE_COOLDOWN_SECS, 1.0),
+        2 => (&[0.0], 26, 0.23, 1.1),
+        3 => (&[-0.06, 0.06], 18, 0.25, 1.1),
+        _ => (&[-0.11, 0.0, 0.11], 17, 0.24, 1.15),
+    }
+}
 
 struct Player {
     id: u32,
@@ -93,6 +123,11 @@ struct Player {
     dash_dir_y: f32,
     rapid_fire_secs: f32,
     hit_flash_secs: f32,
+    plasma_shield: i32,
+    hyper_core_secs: f32,
+    phase_boost_secs: f32,
+    ricochet_secs: f32,
+    weapon_level: u8,
     input: PlayerInput,
     ai_strafe_dir: f32,
     ai_strafe_timer: f32,
@@ -106,6 +141,9 @@ struct Bullet {
     y: f32,
     vx: f32,
     vy: f32,
+    radius: f32,
+    damage: i32,
+    bounces_left: u8,
     color: String,
     ttl: f32,
 }
@@ -118,7 +156,8 @@ struct Pickup {
 }
 
 struct GameWorld {
-    next_player_id: u32,
+    stage: StageId,
+    next_bot_id: u32,
     next_bullet_id: u32,
     next_pickup_id: u32,
     next_bot_name_idx: usize,
@@ -131,9 +170,10 @@ struct GameWorld {
 }
 
 impl GameWorld {
-    fn new() -> Self {
+    fn new(stage: StageId) -> Self {
         Self {
-            next_player_id: 1,
+            stage,
+            next_bot_id: 1_000_000,
             next_bullet_id: 1,
             next_pickup_id: 1,
             next_bot_name_idx: 0,
@@ -146,10 +186,15 @@ impl GameWorld {
         }
     }
 
+    fn has_humans(&self) -> bool {
+        self.players.values().any(|p| !p.is_bot && p.joined)
+    }
+
     fn pick_spawn_point(&self, id: u32) -> (f32, f32) {
-        let base_idx = (id as usize).saturating_sub(1) % SPAWN_POINTS.len();
-        for offset in 0..SPAWN_POINTS.len() {
-            let (sx, sy) = SPAWN_POINTS[(base_idx + offset) % SPAWN_POINTS.len()];
+        let spawns = self.stage.spawn_points();
+        let base_idx = (id as usize).saturating_sub(1) % spawns.len();
+        for offset in 0..spawns.len() {
+            let (sx, sy) = spawns[(base_idx + offset) % spawns.len()];
             let occupied = self.players.values().any(|p| {
                 p.alive && ((p.x - sx).powi(2) + (p.y - sy).powi(2)) < (PLAYER_RADIUS * 4.0).powi(2)
             });
@@ -157,45 +202,7 @@ impl GameWorld {
                 return (sx, sy);
             }
         }
-        SPAWN_POINTS[base_idx]
-    }
-
-    fn add_player(&mut self) -> u32 {
-        let id = self.next_player_id;
-        self.next_player_id += 1;
-        let color = NEON_COLORS[(id as usize - 1) % NEON_COLORS.len()].to_string();
-        let (x, y) = self.pick_spawn_point(id);
-
-        self.players.insert(
-            id,
-            Player {
-                id,
-                name: format!("Runner-{id}"),
-                joined: false,
-                is_bot: false,
-                x,
-                y,
-                angle: 0.0,
-                hp: MAX_HP,
-                score: 0,
-                color,
-                alive: false,
-                shield_secs: 0.0,
-                respawn_timer: 0.0,
-                fire_cooldown: 0.0,
-                dash_timer: 0.0,
-                dash_cooldown: 0.0,
-                dash_dir_x: 1.0,
-                dash_dir_y: 0.0,
-                rapid_fire_secs: 0.0,
-                hit_flash_secs: 0.0,
-                input: PlayerInput::default(),
-                ai_strafe_dir: 0.0,
-                ai_strafe_timer: 0.0,
-                ai_aim_offset: 0.0,
-            },
-        );
-        id
+        spawns[base_idx]
     }
 
     fn make_unique_nickname(&self, self_id: u32, raw_name: &str) -> String {
@@ -232,23 +239,45 @@ impl GameWorld {
     }
 
     fn join_player(&mut self, id: u32, raw_name: &str) {
-        let spawn = self.pick_spawn_point(id);
+        let colors = stage_colors(self.stage);
+        let color = colors[(id as usize).saturating_sub(1) % colors.len()].to_string();
+        let (x, y) = self.pick_spawn_point(id);
         let final_name = self.make_unique_nickname(id, raw_name);
-        if let Some(p) = self.players.get_mut(&id) {
-            p.name = final_name;
-            p.joined = true;
-            p.alive = true;
-            p.hp = MAX_HP;
-            p.x = spawn.0;
-            p.y = spawn.1;
-            p.shield_secs = SPAWN_SHIELD_SECS;
-            p.respawn_timer = 0.0;
-            p.fire_cooldown = 0.0;
-            p.dash_timer = 0.0;
-            p.dash_cooldown = 0.0;
-            p.rapid_fire_secs = 0.0;
-            p.hit_flash_secs = 0.0;
-        }
+
+        self.players.insert(
+            id,
+            Player {
+                id,
+                name: final_name,
+                joined: true,
+                is_bot: false,
+                x,
+                y,
+                angle: 0.0,
+                hp: MAX_HP,
+                score: 0,
+                color,
+                alive: true,
+                shield_secs: SPAWN_SHIELD_SECS,
+                respawn_timer: 0.0,
+                fire_cooldown: 0.0,
+                dash_timer: 0.0,
+                dash_cooldown: 0.0,
+                dash_dir_x: 1.0,
+                dash_dir_y: 0.0,
+                rapid_fire_secs: 0.0,
+                hit_flash_secs: 0.0,
+                plasma_shield: 0,
+                hyper_core_secs: 0.0,
+                phase_boost_secs: 0.0,
+                ricochet_secs: 0.0,
+                weapon_level: 1,
+                input: PlayerInput::default(),
+                ai_strafe_dir: 0.0,
+                ai_strafe_timer: 0.0,
+                ai_aim_offset: 0.0,
+            },
+        );
         self.sync_bots();
     }
 
@@ -296,13 +325,15 @@ impl GameWorld {
             }
         }
 
+        let bot_names = stage_bot_names(self.stage);
+        let colors = stage_colors(self.stage);
         let mut rng = rand::rng();
         while bot_ids.len() < desired_bots {
-            let id = self.next_player_id;
-            self.next_player_id += 1;
-            let name = BOT_NAMES[self.next_bot_name_idx % BOT_NAMES.len()].to_string();
+            let id = self.next_bot_id;
+            self.next_bot_id += 1;
+            let name = bot_names[self.next_bot_name_idx % bot_names.len()].to_string();
+            let color = colors[self.next_bot_name_idx % colors.len()].to_string();
             self.next_bot_name_idx += 1;
-            let color = NEON_COLORS[(id as usize - 1) % NEON_COLORS.len()].to_string();
             let (x, y) = self.pick_spawn_point(id);
 
             self.players.insert(
@@ -328,6 +359,11 @@ impl GameWorld {
                     dash_dir_y: 0.0,
                     rapid_fire_secs: 0.0,
                     hit_flash_secs: 0.0,
+                    plasma_shield: 0,
+                    hyper_core_secs: 0.0,
+                    phase_boost_secs: 0.0,
+                    ricochet_secs: 0.0,
+                    weapon_level: 1,
                     input: PlayerInput::default(),
                     ai_strafe_dir: if rng.random_bool(0.5) { 1.0 } else { -1.0 },
                     ai_strafe_timer: rng.random_range(0.4..1.4),
@@ -346,6 +382,7 @@ impl GameWorld {
             .map(|p| (p.id, p.x, p.y))
             .collect();
 
+        let stage = self.stage;
         let mut rng = rand::rng();
         for bot in self.players.values_mut() {
             if !bot.is_bot || !bot.alive {
@@ -378,7 +415,7 @@ impl GameWorld {
             let dy = ty - bot.y;
             let dist = (dx * dx + dy * dy).sqrt();
             let angle = dy.atan2(dx);
-            let los = has_line_of_sight(bot.x, bot.y, tx, ty);
+            let los = has_line_of_sight_for_stage(stage, bot.x, bot.y, tx, ty);
 
             let forward = if los {
                 if dist > 340.0 {
@@ -418,8 +455,7 @@ impl GameWorld {
     }
 
     fn update_pickups(&mut self, dt: f32) {
-        let humans_present = self.players.values().any(|p| !p.is_bot && p.joined);
-        if !humans_present {
+        if !self.has_humans() {
             return;
         }
 
@@ -427,10 +463,12 @@ impl GameWorld {
         if self.pickup_spawn_timer <= 0.0 {
             self.pickup_spawn_timer = PICKUP_SPAWN_INTERVAL_SECS;
             if self.pickups.len() < MAX_ACTIVE_PICKUPS {
+                let points = self.stage.pickup_spawn_points();
+                let (kind_a, kind_b) = stage_pickup_pair(self.stage);
                 let mut rng = rand::rng();
-                let start = rng.random_range(0..PICKUP_SPAWN_POINTS.len());
-                for offset in 0..PICKUP_SPAWN_POINTS.len() {
-                    let (px, py) = PICKUP_SPAWN_POINTS[(start + offset) % PICKUP_SPAWN_POINTS.len()];
+                let start = rng.random_range(0..points.len());
+                for offset in 0..points.len() {
+                    let (px, py) = points[(start + offset) % points.len()];
                     let occupied = self
                         .pickups
                         .iter()
@@ -438,11 +476,7 @@ impl GameWorld {
                     if !occupied {
                         let id = self.next_pickup_id;
                         self.next_pickup_id += 1;
-                        let kind = if rng.random_bool(0.5) {
-                            PickupKind::Heal
-                        } else {
-                            PickupKind::Overclock
-                        };
+                        let kind = if rng.random_bool(0.5) { kind_a } else { kind_b };
                         self.pickups.push(Pickup {
                             id,
                             x: px,
@@ -472,30 +506,40 @@ impl GameWorld {
 
             if let Some(pid) = collector {
                 if let Some(p) = self.players.get_mut(&pid) {
-                    match pk.kind {
+                    let (color, value) = match pk.kind {
                         PickupKind::Heal => {
                             p.hp = (p.hp + HEAL_AMOUNT).min(MAX_HP);
-                            self.pending_effects.push(EffectEvent {
-                                x: pk.x,
-                                y: pk.y,
-                                color: "#39ff14".to_string(),
-                                kind: EffectKind::Pickup,
-                                target_id: Some(pid),
-                                value: HEAL_AMOUNT,
-                            });
+                            ("#39ff14", HEAL_AMOUNT)
                         }
                         PickupKind::Overclock => {
                             p.rapid_fire_secs = OVERCLOCK_DURATION_SECS;
-                            self.pending_effects.push(EffectEvent {
-                                x: pk.x,
-                                y: pk.y,
-                                color: "#ffbe0b".to_string(),
-                                kind: EffectKind::Pickup,
-                                target_id: Some(pid),
-                                value: 0,
-                            });
+                            ("#ffbe0b", 1)
                         }
-                    }
+                        PickupKind::PlasmaShield => {
+                            p.plasma_shield = (p.plasma_shield + PLASMA_SHIELD_AMOUNT).min(PLASMA_SHIELD_AMOUNT);
+                            ("#00f5ff", PLASMA_SHIELD_AMOUNT)
+                        }
+                        PickupKind::HyperCore => {
+                            p.hyper_core_secs = HYPER_CORE_DURATION_SECS;
+                            ("#ff4500", 2)
+                        }
+                        PickupKind::PhaseBoost => {
+                            p.phase_boost_secs = PHASE_BOOST_DURATION_SECS;
+                            ("#39ff14", 3)
+                        }
+                        PickupKind::Ricochet => {
+                            p.ricochet_secs = RICOCHET_DURATION_SECS;
+                            ("#c084fc", 4)
+                        }
+                    };
+                    self.pending_effects.push(EffectEvent {
+                        x: pk.x,
+                        y: pk.y,
+                        color: color.to_string(),
+                        kind: EffectKind::Pickup,
+                        target_id: Some(pid),
+                        value,
+                    });
                 }
             } else {
                 remaining.push(pk);
@@ -513,6 +557,8 @@ impl GameWorld {
         }
         self.kill_feed.retain(|(_, ttl)| *ttl > 0.0);
 
+        let stage = self.stage;
+        let obstacles = stage.obstacles();
         let mut spawn_bullets = Vec::new();
         let mut respawn_ids = Vec::new();
         let mut dash_effects = Vec::new();
@@ -530,10 +576,14 @@ impl GameWorld {
             }
 
             player.shield_secs = (player.shield_secs - dt).max(0.0);
-            player.dash_cooldown = (player.dash_cooldown - dt).max(0.0);
+            let dash_cd_rate = if player.phase_boost_secs > 0.0 { 2.0 } else { 1.0 };
+            player.dash_cooldown = (player.dash_cooldown - dt * dash_cd_rate).max(0.0);
             player.dash_timer = (player.dash_timer - dt).max(0.0);
             player.rapid_fire_secs = (player.rapid_fire_secs - dt).max(0.0);
             player.hit_flash_secs = (player.hit_flash_secs - dt).max(0.0);
+            player.hyper_core_secs = (player.hyper_core_secs - dt).max(0.0);
+            player.phase_boost_secs = (player.phase_boost_secs - dt).max(0.0);
+            player.ricochet_secs = (player.ricochet_secs - dt).max(0.0);
 
             let mut dx = 0.0_f32;
             let mut dy = 0.0_f32;
@@ -577,14 +627,19 @@ impl GameWorld {
             if player.dash_timer > 0.0 {
                 player.x += player.dash_dir_x * DASH_SPEED * dt;
                 player.y += player.dash_dir_y * DASH_SPEED * dt;
-                resolve_circle_obstacles(&mut player.x, &mut player.y, PLAYER_RADIUS);
+                resolve_circle_obstacles_for_stage(stage, &mut player.x, &mut player.y, PLAYER_RADIUS);
             } else {
                 let len_sq = dx * dx + dy * dy;
                 if len_sq > 0.0 {
                     let inv_len = len_sq.sqrt().recip();
-                    player.x += dx * inv_len * PLAYER_SPEED * dt;
-                    player.y += dy * inv_len * PLAYER_SPEED * dt;
-                    resolve_circle_obstacles(&mut player.x, &mut player.y, PLAYER_RADIUS);
+                    let speed = if player.phase_boost_secs > 0.0 {
+                        PLAYER_SPEED * PHASE_BOOST_SPEED_MULT
+                    } else {
+                        PLAYER_SPEED
+                    };
+                    player.x += dx * inv_len * speed * dt;
+                    player.y += dy * inv_len * speed * dt;
+                    resolve_circle_obstacles_for_stage(stage, &mut player.x, &mut player.y, PLAYER_RADIUS);
                 }
             }
 
@@ -592,32 +647,53 @@ impl GameWorld {
 
             if player.input.shoot && player.fire_cooldown <= 0.0 {
                 player.shield_secs = 0.0;
+                let (spreads, base_dmg, base_cd, speed_mult) = weapon_pattern(player.weapon_level);
                 player.fire_cooldown = if player.is_bot {
                     BOT_FIRE_COOLDOWN_SECS
                 } else if player.rapid_fire_secs > 0.0 {
-                    OVERCLOCK_FIRE_COOLDOWN_SECS
+                    base_cd * 0.55
                 } else {
-                    FIRE_COOLDOWN_SECS
+                    base_cd
                 };
-                let dir_x = player.angle.cos();
-                let dir_y = player.angle.sin();
-                let muzzle_offset = PLAYER_RADIUS + BULLET_RADIUS + 4.0;
-                let bullet_id = self.next_bullet_id;
-                self.next_bullet_id += 1;
-                spawn_bullets.push(Bullet {
-                    id: bullet_id,
-                    owner_id: player.id,
-                    x: player.x + dir_x * muzzle_offset,
-                    y: player.y + dir_y * muzzle_offset,
-                    vx: dir_x * BULLET_SPEED,
-                    vy: dir_y * BULLET_SPEED,
-                    color: if player.rapid_fire_secs > 0.0 {
-                        "#ffbe0b".to_string()
-                    } else {
-                        player.color.clone()
-                    },
-                    ttl: BULLET_MAX_LIFETIME_SECS,
-                });
+                let is_hyper = player.hyper_core_secs > 0.0;
+                let radius = if is_hyper {
+                    HYPER_CORE_BULLET_RADIUS
+                } else {
+                    BULLET_RADIUS
+                };
+                let damage = base_dmg + if is_hyper { 14 } else { 0 };
+                let bounces_left = if player.ricochet_secs > 0.0 { 1 } else { 0 };
+                let color = if is_hyper {
+                    "#ff4500".to_string()
+                } else if player.rapid_fire_secs > 0.0 {
+                    "#ffbe0b".to_string()
+                } else if bounces_left > 0 {
+                    "#c084fc".to_string()
+                } else {
+                    player.color.clone()
+                };
+
+                let muzzle_offset = PLAYER_RADIUS + radius + 4.0;
+                for &angle_offset in spreads {
+                    let shot_angle = player.angle + angle_offset;
+                    let dir_x = shot_angle.cos();
+                    let dir_y = shot_angle.sin();
+                    let bullet_id = self.next_bullet_id;
+                    self.next_bullet_id += 1;
+                    spawn_bullets.push(Bullet {
+                        id: bullet_id,
+                        owner_id: player.id,
+                        x: player.x + dir_x * muzzle_offset,
+                        y: player.y + dir_y * muzzle_offset,
+                        vx: dir_x * BULLET_SPEED * speed_mult,
+                        vy: dir_y * BULLET_SPEED * speed_mult,
+                        radius,
+                        damage,
+                        bounces_left,
+                        color: color.clone(),
+                        ttl: BULLET_MAX_LIFETIME_SECS,
+                    });
+                }
             }
         }
 
@@ -636,16 +712,21 @@ impl GameWorld {
                 p.dash_cooldown = 0.0;
                 p.rapid_fire_secs = 0.0;
                 p.hit_flash_secs = 0.0;
+                p.plasma_shield = 0;
+                p.hyper_core_secs = 0.0;
+                p.phase_boost_secs = 0.0;
+                p.ricochet_secs = 0.0;
             }
         }
 
         self.bullets.extend(spawn_bullets);
 
-        let hit_dist_sq = (PLAYER_RADIUS + BULLET_RADIUS).powi(2);
         let mut surviving_bullets = Vec::with_capacity(self.bullets.len());
-        let mut hits: Vec<(u32, u32, f32, f32, String)> = Vec::new();
+        let mut hits: Vec<(u32, u32, f32, f32, i32, String)> = Vec::new();
 
         for mut b in self.bullets.drain(..) {
+            let prev_x = b.x;
+            let prev_y = b.y;
             b.x += b.vx * dt;
             b.y += b.vy * dt;
             b.ttl -= dt;
@@ -654,33 +735,78 @@ impl GameWorld {
                 continue;
             }
 
-            if b.x < 0.0 || b.x > ARENA_WIDTH || b.y < 0.0 || b.y > ARENA_HEIGHT {
-                self.pending_effects.push(EffectEvent {
-                    x: b.x.clamp(0.0, ARENA_WIDTH),
-                    y: b.y.clamp(0.0, ARENA_HEIGHT),
-                    color: b.color,
-                    kind: EffectKind::WallSpark,
-                    target_id: None,
-                    value: 0,
-                });
-                continue;
+            let out_x = b.x < b.radius || b.x > ARENA_WIDTH - b.radius;
+            let out_y = b.y < b.radius || b.y > ARENA_HEIGHT - b.radius;
+            if out_x || out_y {
+                if b.bounces_left > 0 {
+                    if out_x {
+                        b.vx = -b.vx;
+                        b.x = b.x.clamp(b.radius, ARENA_WIDTH - b.radius);
+                    }
+                    if out_y {
+                        b.vy = -b.vy;
+                        b.y = b.y.clamp(b.radius, ARENA_HEIGHT - b.radius);
+                    }
+                    b.bounces_left -= 1;
+                    self.pending_effects.push(EffectEvent {
+                        x: b.x,
+                        y: b.y,
+                        color: b.color.clone(),
+                        kind: EffectKind::WallSpark,
+                        target_id: None,
+                        value: 0,
+                    });
+                } else {
+                    self.pending_effects.push(EffectEvent {
+                        x: b.x.clamp(0.0, ARENA_WIDTH),
+                        y: b.y.clamp(0.0, ARENA_HEIGHT),
+                        color: b.color,
+                        kind: EffectKind::WallSpark,
+                        target_id: None,
+                        value: 0,
+                    });
+                    continue;
+                }
             }
 
-            if OBSTACLES
+            if let Some(obs) = obstacles
                 .iter()
-                .any(|obs| circle_rect_overlap(b.x, b.y, BULLET_RADIUS, obs))
+                .find(|obs| circle_rect_overlap(b.x, b.y, b.radius, obs))
             {
-                self.pending_effects.push(EffectEvent {
-                    x: b.x,
-                    y: b.y,
-                    color: b.color,
-                    kind: EffectKind::WallSpark,
-                    target_id: None,
-                    value: 0,
-                });
-                continue;
+                if b.bounces_left > 0 {
+                    let crossed_x = prev_x <= obs.x - b.radius || prev_x >= obs.x + obs.w + b.radius;
+                    let crossed_y = prev_y <= obs.y - b.radius || prev_y >= obs.y + obs.h + b.radius;
+                    if crossed_x {
+                        b.vx = -b.vx;
+                    }
+                    if crossed_y || !crossed_x {
+                        b.vy = -b.vy;
+                    }
+                    b.x = prev_x;
+                    b.y = prev_y;
+                    b.bounces_left -= 1;
+                    self.pending_effects.push(EffectEvent {
+                        x: b.x,
+                        y: b.y,
+                        color: b.color.clone(),
+                        kind: EffectKind::WallSpark,
+                        target_id: None,
+                        value: 0,
+                    });
+                } else {
+                    self.pending_effects.push(EffectEvent {
+                        x: b.x,
+                        y: b.y,
+                        color: b.color,
+                        kind: EffectKind::WallSpark,
+                        target_id: None,
+                        value: 0,
+                    });
+                    continue;
+                }
             }
 
+            let hit_dist_sq = (PLAYER_RADIUS + b.radius).powi(2);
             let hit_target = self.players.values().find_map(|p| {
                 if p.joined && p.alive && p.shield_secs <= 0.0 && p.id != b.owner_id {
                     let dx = p.x - b.x;
@@ -693,7 +819,7 @@ impl GameWorld {
             });
 
             if let Some(target_id) = hit_target {
-                hits.push((b.owner_id, target_id, b.x, b.y, b.color));
+                hits.push((b.owner_id, target_id, b.x, b.y, b.damage, b.color));
             } else {
                 surviving_bullets.push(b);
             }
@@ -701,11 +827,13 @@ impl GameWorld {
 
         self.bullets = surviving_bullets;
 
-        for (owner_id, target_id, hx, hy, bullet_color) in hits {
+        for (owner_id, target_id, hx, hy, dmg, bullet_color) in hits {
             let mut victim_info: Option<(String, String, f32, f32)> = None;
             if let Some(target) = self.players.get_mut(&target_id) {
                 if target.alive && target.shield_secs <= 0.0 {
-                    target.hp -= BULLET_DAMAGE;
+                    let absorbed = dmg.min(target.plasma_shield);
+                    target.plasma_shield -= absorbed;
+                    target.hp -= dmg - absorbed;
                     target.hit_flash_secs = 0.14;
                     self.pending_effects.push(EffectEvent {
                         x: hx,
@@ -713,7 +841,7 @@ impl GameWorld {
                         color: bullet_color,
                         kind: EffectKind::Hit,
                         target_id: Some(target_id),
-                        value: BULLET_DAMAGE,
+                        value: dmg,
                     });
 
                     if target.hp <= 0 {
@@ -721,6 +849,10 @@ impl GameWorld {
                         target.alive = false;
                         target.respawn_timer = RESPAWN_DELAY_SECS;
                         target.rapid_fire_secs = 0.0;
+                        target.plasma_shield = 0;
+                        target.hyper_core_secs = 0.0;
+                        target.phase_boost_secs = 0.0;
+                        target.ricochet_secs = 0.0;
                         victim_info = Some((
                             target.name.clone(),
                             target.color.clone(),
@@ -741,9 +873,25 @@ impl GameWorld {
                 });
 
                 let mut killer_info: Option<(String, String)> = None;
+                let mut level_up_info: Option<(f32, f32, u8)> = None;
                 if let Some(owner) = self.players.get_mut(&owner_id) {
                     owner.score += 1;
                     killer_info = Some((owner.name.clone(), owner.color.clone()));
+                    let new_level = weapon_level_for_score(owner.score);
+                    if new_level > owner.weapon_level {
+                        owner.weapon_level = new_level;
+                        level_up_info = Some((owner.x, owner.y, new_level));
+                    }
+                }
+                if let Some((lx, ly, lvl)) = level_up_info {
+                    self.pending_effects.push(EffectEvent {
+                        x: lx,
+                        y: ly,
+                        color: "#facc15".to_string(),
+                        kind: EffectKind::LevelUp,
+                        target_id: Some(owner_id),
+                        value: lvl as i32,
+                    });
                 }
                 if let Some((killer_name, killer_color)) = killer_info {
                     self.kill_feed.push((
@@ -787,6 +935,11 @@ impl GameWorld {
                 dash_active: p.dash_timer > 0.0,
                 rapid_fire_secs: p.rapid_fire_secs,
                 hit_flash_secs: p.hit_flash_secs,
+                plasma_shield: p.plasma_shield,
+                hyper_core_secs: p.hyper_core_secs,
+                phase_boost_secs: p.phase_boost_secs,
+                ricochet_secs: p.ricochet_secs,
+                weapon_level: p.weapon_level,
             })
             .collect();
         players.sort_by_key(|p| p.id);
@@ -799,6 +952,7 @@ impl GameWorld {
                 owner_id: b.owner_id,
                 x: b.x,
                 y: b.y,
+                radius: b.radius,
                 color: b.color.clone(),
             })
             .collect();
@@ -816,6 +970,7 @@ impl GameWorld {
             .collect();
 
         ServerMsg::Snapshot {
+            stage: self.stage,
             players,
             bullets,
             kill_feed,
@@ -826,9 +981,15 @@ impl GameWorld {
 }
 
 #[derive(Clone)]
-struct AppState {
+struct Room {
     world: Arc<Mutex<GameWorld>>,
     snapshot_tx: broadcast::Sender<String>,
+}
+
+#[derive(Clone)]
+struct AppState {
+    rooms: Arc<HashMap<StageId, Room>>,
+    next_player_id: Arc<AtomicU32>,
 }
 
 async fn ws_handler(
@@ -839,14 +1000,10 @@ async fn ws_handler(
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState) {
-    let player_id = {
-        let mut world = state.world.lock().expect("world mutex poisoned");
-        world.add_player()
-    };
+    let player_id = state.next_player_id.fetch_add(1, Ordering::Relaxed);
     info!("Player {player_id} connected");
 
     let (mut sender, mut receiver) = socket.split();
-
     let welcome = ServerMsg::Welcome {
         id: player_id,
         arena_width: ARENA_WIDTH,
@@ -854,32 +1011,70 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     };
     if let Ok(json) = serde_json::to_string(&welcome) {
         if sender.send(Message::Text(json.into())).await.is_err() {
-            state
-                .world
-                .lock()
-                .expect("world mutex poisoned")
-                .remove_player(player_id);
             return;
         }
     }
 
-    let mut rx = state.snapshot_tx.subscribe();
-    let send_task = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
             if sender.send(Message::Text(msg.into())).await.is_err() {
                 break;
             }
         }
     });
 
+    let mut active_stage: Option<StageId> = None;
+    let mut forward_task: Option<JoinHandle<()>> = None;
+
     while let Some(Ok(msg)) = receiver.next().await {
         match msg {
             Message::Text(text) => {
                 if let Ok(client_msg) = serde_json::from_str::<ClientMsg>(text.as_str()) {
-                    let mut world = state.world.lock().expect("world mutex poisoned");
                     match client_msg {
-                        ClientMsg::Join { name } => world.join_player(player_id, &name),
-                        ClientMsg::Input(input) => world.set_input(player_id, input),
+                        ClientMsg::Join { name, stage } => {
+                            if let Some(prev_stage) = active_stage {
+                                if let Some(prev_room) = state.rooms.get(&prev_stage) {
+                                    prev_room
+                                        .world
+                                        .lock()
+                                        .expect("world mutex poisoned")
+                                        .remove_player(player_id);
+                                }
+                            }
+                            if let Some(task) = forward_task.take() {
+                                task.abort();
+                            }
+
+                            if let Some(room) = state.rooms.get(&stage) {
+                                {
+                                    let mut world =
+                                        room.world.lock().expect("world mutex poisoned");
+                                    world.join_player(player_id, &name);
+                                }
+                                let mut rx = room.snapshot_tx.subscribe();
+                                let tx = out_tx.clone();
+                                forward_task = Some(tokio::spawn(async move {
+                                    while let Ok(snapshot) = rx.recv().await {
+                                        if tx.send(snapshot).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }));
+                                active_stage = Some(stage);
+                                info!("Player {player_id} joined stage {:?}", stage);
+                            }
+                        }
+                        ClientMsg::Input(input) => {
+                            if let Some(stage) = active_stage {
+                                if let Some(room) = state.rooms.get(&stage) {
+                                    room.world
+                                        .lock()
+                                        .expect("world mutex poisoned")
+                                        .set_input(player_id, input);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -888,12 +1083,19 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     }
 
-    send_task.abort();
-    state
-        .world
-        .lock()
-        .expect("world mutex poisoned")
-        .remove_player(player_id);
+    if let Some(task) = forward_task.take() {
+        task.abort();
+    }
+    writer_task.abort();
+
+    if let Some(stage) = active_stage {
+        if let Some(room) = state.rooms.get(&stage) {
+            room.world
+                .lock()
+                .expect("world mutex poisoned")
+                .remove_player(player_id);
+        }
+    }
     info!("Player {player_id} disconnected");
 }
 
@@ -911,28 +1113,47 @@ fn resolve_dist_dir() -> &'static str {
 async fn main() {
     tracing_subscriber::fmt::init();
 
-    let world = Arc::new(Mutex::new(GameWorld::new()));
-    let (snapshot_tx, _) = broadcast::channel::<String>(64);
+    let mut rooms_map = HashMap::new();
+    for &stage in ALL_STAGES {
+        let (snapshot_tx, _) = broadcast::channel::<String>(64);
+        rooms_map.insert(
+            stage,
+            Room {
+                world: Arc::new(Mutex::new(GameWorld::new(stage))),
+                snapshot_tx,
+            },
+        );
+    }
+    let rooms = Arc::new(rooms_map);
 
-    let tick_world = Arc::clone(&world);
-    let tick_tx = snapshot_tx.clone();
+    let tick_rooms = Arc::clone(&rooms);
     tokio::spawn(async move {
         let dt = 1.0 / SERVER_TICK_HZ as f32;
         let mut interval = tokio::time::interval(Duration::from_millis(1000 / SERVER_TICK_HZ));
         loop {
             interval.tick().await;
-            let snapshot_json = {
-                let mut w = tick_world.lock().expect("world mutex poisoned");
-                w.step(dt);
-                serde_json::to_string(&w.snapshot()).ok()
-            };
-            if let Some(json) = snapshot_json {
-                let _ = tick_tx.send(json);
+            for &stage in ALL_STAGES {
+                if let Some(room) = tick_rooms.get(&stage) {
+                    let snapshot_json = {
+                        let mut w = room.world.lock().expect("world mutex poisoned");
+                        if !w.has_humans() {
+                            continue;
+                        }
+                        w.step(dt);
+                        serde_json::to_string(&w.snapshot()).ok()
+                    };
+                    if let Some(json) = snapshot_json {
+                        let _ = room.snapshot_tx.send(json);
+                    }
+                }
             }
         }
     });
 
-    let state = AppState { world, snapshot_tx };
+    let state = AppState {
+        rooms,
+        next_player_id: Arc::new(AtomicU32::new(1)),
+    };
     let dist_dir = resolve_dist_dir();
     if !Path::new(dist_dir).exists() {
         warn!("Static dir '{dist_dir}' not found. Run `trunk build` inside `client/` first.");
@@ -948,7 +1169,7 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    info!("Neon Breach server listening on http://127.0.0.1:{port}");
+    info!("Glitch Arena server listening on http://127.0.0.1:{port}");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

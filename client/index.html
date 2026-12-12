@@ -72,6 +72,36 @@
       color: #ff2a85;
     }
 
+    .hp-bar-track {
+      position: relative;
+      width: 100%;
+      height: 10px;
+      margin: 2px 0 4px;
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(148, 163, 184, 0.45);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    #hud-hp-fill {
+      height: 100%;
+      background: #39ff14;
+      transition: width 0.08s linear, background-color 0.15s ease;
+    }
+
+    #hud-shield-fill {
+      position: absolute;
+      top: 0;
+      left: 0;
+      height: 100%;
+      background: rgba(59, 130, 246, 0.72);
+      transition: width 0.08s linear;
+    }
+
+    #hud-weapon {
+      color: #facc15;
+    }
+
     #leaderboard {
       position: fixed;
       top: 16px;
@@ -188,13 +218,78 @@
     }
 
     .join-card {
-      width: min(92vw, 380px);
-      padding: 28px 24px;
+      width: min(94vw, 680px);
+      padding: 26px 24px;
       background: rgba(7, 13, 28, 0.94);
       border: 1px solid #00f5ff;
       border-radius: 12px;
       box-shadow: 0 0 35px rgba(0, 245, 255, 0.25), inset 0 0 20px rgba(255, 42, 133, 0.08);
       text-align: center;
+    }
+
+    .stage-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-bottom: 16px;
+      text-align: left;
+    }
+
+    @media (max-width: 640px) {
+      .stage-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .stage-card {
+      padding: 12px;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 8px;
+      cursor: pointer;
+      transition: transform 0.12s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .stage-card:hover {
+      transform: translateY(-2px);
+      border-color: rgba(226, 241, 255, 0.65);
+    }
+
+    .stage-card.selected[data-stage="cyber"] {
+      border-color: #00f5ff;
+      box-shadow: 0 0 16px rgba(0, 245, 255, 0.35);
+      background: rgba(0, 245, 255, 0.1);
+    }
+
+    .stage-card.selected[data-stage="ww2"] {
+      border-color: #eab308;
+      box-shadow: 0 0 16px rgba(234, 179, 8, 0.35);
+      background: rgba(132, 204, 22, 0.12);
+    }
+
+    .stage-card.selected[data-stage="pixel"] {
+      border-color: #c084fc;
+      box-shadow: 0 0 16px rgba(192, 132, 252, 0.35);
+      background: rgba(168, 85, 247, 0.14);
+    }
+
+    .stage-name {
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      margin-bottom: 4px;
+    }
+
+    .stage-chassis {
+      font-size: 11px;
+      color: #cbd5e1;
+      margin-bottom: 4px;
+    }
+
+    .stage-buffs {
+      font-size: 10px;
+      color: #94a3b8;
+      letter-spacing: 0.04em;
     }
 
     .join-title {
@@ -278,6 +373,10 @@
 
   <div id="hud">
     <div class="hud-row">
+      <span class="hud-label">STAGE</span>
+      <span id="hud-stage" class="hud-value">NEON CYBER</span>
+    </div>
+    <div class="hud-row">
       <span class="hud-label">AGENT</span>
       <span id="hud-name" class="hud-value">-</span>
     </div>
@@ -287,7 +386,15 @@
     </div>
     <div class="hud-row">
       <span class="hud-label">INTEGRITY</span>
-      <span id="hud-hp" class="hud-value">100 / 100</span>
+      <span id="hud-hp" class="hud-value">200 / 200</span>
+    </div>
+    <div class="hp-bar-track">
+      <div id="hud-hp-fill" style="width: 100%;"></div>
+      <div id="hud-shield-fill" style="width: 0%;"></div>
+    </div>
+    <div class="hud-row">
+      <span class="hud-label">WEAPON</span>
+      <span id="hud-weapon" class="hud-value">LV.1 (0/2)</span>
     </div>
     <div class="hud-row">
       <span class="hud-label">KILLS</span>
@@ -310,13 +417,30 @@
 
   <div id="kill-feed"></div>
 
-  <div id="controls-hint">WASD: MOVE &nbsp;•&nbsp; MOUSE: AIM / FIRE &nbsp;•&nbsp; SPACE / SHIFT: DASH &nbsp;•&nbsp; M: MUTE</div>
+  <div id="controls-hint">WASD: MOVE &nbsp;•&nbsp; MOUSE: AIM / FIRE &nbsp;•&nbsp; SPACE/SHIFT: DASH &nbsp;•&nbsp; M: MUTE &nbsp;•&nbsp; ESC: STAGE</div>
 
   <div id="join-overlay">
     <div class="join-card">
-      <h1 class="join-title">PILIH NICKNAME</h1>
-      <p class="join-subtitle">Nickname kamu akan terlihat oleh semua pemain di arena</p>
+      <h1 class="join-title">GLITCH ARENA</h1>
+      <p class="join-subtitle">Masukkan nickname &amp; pilih stage pertempuran</p>
       <input id="name-input" type="text" maxlength="16" autocomplete="off" placeholder="Masukkan nickname..." autofocus />
+      <div class="stage-grid">
+        <div id="stage-cyber" class="stage-card selected" data-stage="cyber">
+          <div class="stage-name" style="color: #00f5ff;">NEON CYBER</div>
+          <div class="stage-chassis">Neon Vector • Cyber Drone</div>
+          <div class="stage-buffs">Heal • Overclock</div>
+        </div>
+        <div id="stage-ww2" class="stage-card" data-stage="ww2">
+          <div class="stage-name" style="color: #facc15;">FRONTLINE 1944</div>
+          <div class="stage-chassis">Cartoonist WW2 • Prajurit SMG</div>
+          <div class="stage-buffs">Armor Vest • Heavy MG</div>
+        </div>
+        <div id="stage-pixel" class="stage-card" data-stage="pixel">
+          <div class="stage-name" style="color: #c084fc;">ARCANE PIXEL</div>
+          <div class="stage-chassis">8-Bit Pixel Art • Dungeon Mage</div>
+          <div class="stage-buffs">Haste Potion • Arcane Bounce</div>
+        </div>
+      </div>
       <div id="join-error"></div>
       <button id="join-btn" type="button" disabled>CONNECTING...</button>
     </div>
