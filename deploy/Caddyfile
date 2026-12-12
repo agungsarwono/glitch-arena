@@ -1,0 +1,8 @@
+just4fun.my.id {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:3000
+}
+
+www.just4fun.my.id {
+    redir https://just4fun.my.id{uri} permanent
+}

@@ -1,0 +1,96 @@
+name: Build & Deploy Glitch Arena
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (with wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Trunk (prebuilt Linux binary)
+        run: |
+          TRUNK_VERSION="0.22.2"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
+            | tar -xz -C /usr/local/bin
+          trunk --version
+
+      - name: Run shared unit tests
+        run: cargo test -p shared
+
+      - name: Build WASM client (release)
+        working-directory: client
+        run: trunk build --release
+
+      - name: Build Linux server binary (release)
+        run: cargo build --release -p server
+
+      - name: Package release bundle
+        run: |
+          mkdir -p release-bundle/client
+          cp target/release/server release-bundle/server
+          cp -r client/dist release-bundle/client/dist
+          tar -czf glitch-arena-linux.tar.gz -C release-bundle .
+          ls -lh glitch-arena-linux.tar.gz
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: glitch-arena-linux
+          path: glitch-arena-linux.tar.gz
+          retention-days: 14
+
+      - name: Deploy to VPS over SSH (when secrets are configured)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
+            echo "VPS secrets (VPS_HOST, VPS_USER, VPS_SSH_KEY) not configured yet — skipping SSH deploy."
+            echo "Build artifact 'glitch-arena-linux' is ready to download or deploy once secrets are added."
+            exit 0
+          fi
+
+          PORT="${VPS_PORT:-22}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts
+
+          scp -P "$PORT" -i ~/.ssh/id_deploy glitch-arena-linux.tar.gz "${VPS_USER}@${VPS_HOST}:/tmp/glitch-arena-linux.tar.gz"
+          ssh -p "$PORT" -i ~/.ssh/id_deploy "${VPS_USER}@${VPS_HOST}" bash -s <<'EOF'
+            set -euo pipefail
+            mkdir -p /opt/glitch-arena/staging
+            tar -xzf /tmp/glitch-arena-linux.tar.gz -C /opt/glitch-arena/staging
+            rm -f /tmp/glitch-arena-linux.tar.gz
+
+            install -m 755 /opt/glitch-arena/staging/server /opt/glitch-arena/server.new
+            mv -f /opt/glitch-arena/server.new /opt/glitch-arena/server
+
+            rm -rf /opt/glitch-arena/client/dist.old
+            if [ -d /opt/glitch-arena/client/dist ]; then
+              mv /opt/glitch-arena/client/dist /opt/glitch-arena/client/dist.old
+            fi
+            mkdir -p /opt/glitch-arena/client
+            mv /opt/glitch-arena/staging/client/dist /opt/glitch-arena/client/dist
+            rm -rf /opt/glitch-arena/client/dist.old /opt/glitch-arena/staging
+
+            sudo systemctl restart glitch-arena
+            sudo systemctl is-active --quiet glitch-arena
+            echo "Deploy successful!"
+          EOF

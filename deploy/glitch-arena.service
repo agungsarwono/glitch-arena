@@ -1,0 +1,18 @@
+[Unit]
+Description=Glitch Arena Multiplayer Game Server (Rust)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/glitch-arena
+ExecStart=/opt/glitch-arena/server
+Environment=PORT=3000
+Environment=RUST_LOG=info
+Restart=always
+RestartSec=2
+MemoryMax=512M
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
