@@ -1,7 +1,7 @@
 use shared::{
     next_upgrade_score, sanitize_nickname, BulletState, ClientMsg, EffectEvent, EffectKind,
     KillEvent, PickupKind, PickupState, PlayerInput, PlayerState, ServerMsg, StageId, ARENA_HEIGHT,
-    ARENA_WIDTH, MAX_HP, PICKUP_RADIUS, PLASMA_SHIELD_AMOUNT, PLAYER_RADIUS,
+    ARENA_WIDTH, MAX_HP, PICKUP_RADIUS, PIXEL_SKIN_COUNT, PLASMA_SHIELD_AMOUNT, PLAYER_RADIUS,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -11,8 +11,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{
     AudioContext, CanvasRenderingContext2d, CloseEvent, Document, ErrorEvent, HtmlButtonElement,
-    HtmlCanvasElement, HtmlElement, HtmlInputElement, KeyboardEvent, MessageEvent, MouseEvent,
-    OscillatorType, WebSocket, Window,
+    HtmlCanvasElement, HtmlElement, HtmlImageElement, HtmlInputElement, KeyboardEvent,
+    MessageEvent, MouseEvent, OscillatorType, WebSocket, Window,
 };
 
 #[derive(Clone, Copy)]
@@ -20,6 +20,59 @@ struct RenderPlayer {
     x: f64,
     y: f64,
     angle: f64,
+    moving: bool,
+}
+
+struct SpriteSheetPair {
+    idle: HtmlImageElement,
+    walk: HtmlImageElement,
+}
+
+struct SpriteAtlas {
+    skins: Vec<SpriteSheetPair>,
+    dungeon: Option<HtmlImageElement>,
+}
+
+impl SpriteAtlas {
+    fn load() -> Self {
+        let mut skins = Vec::with_capacity(10);
+        for n in 1..=10 {
+            if let (Ok(idle), Ok(walk)) = (HtmlImageElement::new(), HtmlImageElement::new()) {
+                idle.set_src(&format!("/spritesheets/{n}%20idle.png"));
+                walk.set_src(&format!("/spritesheets/{n}%20walk.png"));
+                skins.push(SpriteSheetPair { idle, walk });
+            }
+        }
+        let dungeon = HtmlImageElement::new().ok().map(|img| {
+            img.set_src("/spritesheets/0x72_DungeonTilesetII_v1.7/0x72_DungeonTilesetII_v1.7.png");
+            img
+        });
+        Self { skins, dungeon }
+    }
+
+    fn dungeon_ready(&self) -> Option<&HtmlImageElement> {
+        self.dungeon
+            .as_ref()
+            .filter(|img| img.complete() && img.natural_width() >= 512)
+    }
+}
+
+fn draw_atlas_tile(
+    ctx: &CanvasRenderingContext2d,
+    img: &HtmlImageElement,
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+    dx: f64,
+    dy: f64,
+    dw: f64,
+    dh: f64,
+) {
+    ctx.set_image_smoothing_enabled(false);
+    let _ = ctx.draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+        img, sx, sy, sw, sh, dx, dy, dw, dh,
+    );
 }
 
 struct Particle {
@@ -156,6 +209,8 @@ struct ClientState {
     joined: bool,
     selected_stage: StageId,
     current_stage: StageId,
+    selected_skin: u8,
+    last_buff_sig: String,
     input: PlayerInput,
     last_sent_input: PlayerInput,
     last_send_ms: f64,
@@ -182,6 +237,7 @@ struct ClientState {
     damage_vignette: f64,
     rng_state: u32,
     sound: SoundEngine,
+    sprites: SpriteAtlas,
     ui_dirty: bool,
     ws: Option<WebSocket>,
 }
@@ -194,6 +250,8 @@ impl ClientState {
             joined: false,
             selected_stage: StageId::NeonCyber,
             current_stage: StageId::NeonCyber,
+            selected_skin: 0,
+            last_buff_sig: String::new(),
             input: PlayerInput::default(),
             last_sent_input: PlayerInput::default(),
             last_send_ms: 0.0,
@@ -220,6 +278,7 @@ impl ClientState {
             damage_vignette: 0.0,
             rng_state: 0x9e37_79b9,
             sound: SoundEngine::new(),
+            sprites: SpriteAtlas::load(),
             ui_dirty: true,
             ws: None,
         }
@@ -241,6 +300,7 @@ impl ClientState {
         self.floating_texts.clear();
         self.shake_intensity = 0.0;
         self.damage_vignette = 0.0;
+        self.last_buff_sig.clear();
         self.ui_dirty = true;
     }
 
@@ -302,6 +362,8 @@ fn send_client_msg(state: &ClientState, msg: &ClientMsg) {
 }
 
 const NICKNAME_STORAGE_KEY: &str = "neon_breach_nickname";
+const SKIN_STORAGE_KEY: &str = "glitch_arena_pixel_skin";
+const PICKER_SKIN_IDS: &[u8] = &[0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15];
 
 fn set_status_text(doc: &Document, text: &str, online: bool) {
     if let Some(el) = doc.get_element_by_id("hud-status") {
@@ -330,21 +392,25 @@ fn set_join_error(doc: &Document, msg: &str) {
     }
 }
 
-fn load_saved_nickname(window: &Window, doc: &Document) {
-    let saved = window
-        .local_storage()
-        .ok()
-        .flatten()
-        .and_then(|storage| storage.get_item(NICKNAME_STORAGE_KEY).ok().flatten())
-        .map(|s| sanitize_nickname(&s))
-        .unwrap_or_default();
-
-    if !saved.is_empty() {
-        if let Some(input) = doc
-            .get_element_by_id("name-input")
-            .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
-        {
-            input.set_value(&saved);
+fn load_saved_prefs(state: &Rc<RefCell<ClientState>>, window: &Window, doc: &Document) {
+    if let Ok(Some(storage)) = window.local_storage() {
+        if let Ok(Some(saved)) = storage.get_item(NICKNAME_STORAGE_KEY) {
+            let clean = sanitize_nickname(&saved);
+            if !clean.is_empty() {
+                if let Some(input) = doc
+                    .get_element_by_id("name-input")
+                    .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+                {
+                    input.set_value(&clean);
+                }
+            }
+        }
+        if let Ok(Some(skin_str)) = storage.get_item(SKIN_STORAGE_KEY) {
+            if let Ok(skin) = skin_str.parse::<u8>() {
+                if PICKER_SKIN_IDS.contains(&skin) {
+                    select_skin_ui(state, window, doc, skin);
+                }
+            }
         }
     }
 }
@@ -352,6 +418,23 @@ fn load_saved_nickname(window: &Window, doc: &Document) {
 fn save_nickname(window: &Window, name: &str) {
     if let Ok(Some(storage)) = window.local_storage() {
         let _ = storage.set_item(NICKNAME_STORAGE_KEY, name);
+    }
+}
+
+fn select_skin_ui(state: &Rc<RefCell<ClientState>>, window: &Window, doc: &Document, skin: u8) {
+    let clamped = skin % PIXEL_SKIN_COUNT;
+    state.borrow_mut().selected_skin = clamped;
+    if let Ok(Some(storage)) = window.local_storage() {
+        let _ = storage.set_item(SKIN_STORAGE_KEY, &clamped.to_string());
+    }
+    for &id_num in PICKER_SKIN_IDS {
+        if let Some(el) = doc.get_element_by_id(&format!("char-skin-{id_num}")) {
+            if id_num == clamped {
+                let _ = el.class_list().add_1("selected");
+            } else {
+                let _ = el.class_list().remove_1("selected");
+            }
+        }
     }
 }
 
@@ -371,10 +454,17 @@ fn select_stage_ui(state: &Rc<RefCell<ClientState>>, doc: &Document, stage: Stag
             }
         }
     }
+    if let Some(picker) = doc.get_element_by_id("char-picker") {
+        if stage == StageId::ArcanePixel {
+            let _ = picker.class_list().remove_1("hidden");
+        } else {
+            let _ = picker.class_list().add_1("hidden");
+        }
+    }
 }
 
 fn open_stage_menu(state: &Rc<RefCell<ClientState>>, doc: &Document) {
-    {
+    let stage = {
         let mut s = state.borrow_mut();
         s.joined = false;
         s.input.up = false;
@@ -383,7 +473,9 @@ fn open_stage_menu(state: &Rc<RefCell<ClientState>>, doc: &Document) {
         s.input.right = false;
         s.input.shoot = false;
         s.input.dash = false;
-    }
+        s.selected_stage
+    };
+    select_stage_ui(state, doc, stage);
     if let Some(overlay) = doc.get_element_by_id("join-overlay") {
         let _ = overlay.class_list().remove_1("hidden");
     }
@@ -508,6 +600,7 @@ fn trigger_join(state: &Rc<RefCell<ClientState>>, window: &Window, doc: &Documen
     save_nickname(window, &name);
 
     let stage = s.selected_stage;
+    let skin = s.selected_skin;
     s.clear_arena_visuals();
     s.current_stage = stage;
     s.joined = true;
@@ -518,8 +611,11 @@ fn trigger_join(state: &Rc<RefCell<ClientState>>, window: &Window, doc: &Documen
     if let Some(hud_stage) = doc.get_element_by_id("hud-stage") {
         hud_stage.set_text_content(Some(stage.display_name()));
     }
+    if let Some(buffs_el) = doc.get_element_by_id("hud-buffs") {
+        buffs_el.set_text_content(Some(""));
+    }
 
-    send_client_msg(&s, &ClientMsg::Join { name, stage });
+    send_client_msg(&s, &ClientMsg::Join { name, stage, skin });
 
     if let Some(overlay) = doc.get_element_by_id("join-overlay") {
         let _ = overlay.class_list().add_1("hidden");
@@ -575,6 +671,22 @@ fn setup_events(
             let doc_st = doc.clone();
             let onclick = Closure::<dyn FnMut()>::new(move || {
                 select_stage_ui(&state_st, &doc_st, stage);
+            });
+            card.set_onclick(Some(onclick.as_ref().unchecked_ref()));
+            onclick.forget();
+        }
+    }
+
+    for &skin_id in PICKER_SKIN_IDS {
+        if let Some(card) = doc
+            .get_element_by_id(&format!("char-skin-{skin_id}"))
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+        {
+            let state_sk = Rc::clone(&state);
+            let win_sk = window.clone();
+            let doc_sk = doc.clone();
+            let onclick = Closure::<dyn FnMut()>::new(move || {
+                select_skin_ui(&state_sk, &win_sk, &doc_sk, skin_id);
             });
             card.set_onclick(Some(onclick.as_ref().unchecked_ref()));
             onclick.forget();
@@ -726,7 +838,9 @@ fn update_interpolation(state: &mut ClientState, dt: f64, now_ms: f64) {
                     rp.x = tx;
                     rp.y = ty;
                     rp.angle = ta;
+                    rp.moving = false;
                 } else {
+                    rp.moving = dist_sq > 0.35;
                     rp.x += (tx - rp.x) * alpha_p;
                     rp.y += (ty - rp.y) * alpha_p;
                     rp.angle = lerp_angle(rp.angle, ta, alpha_p);
@@ -739,6 +853,7 @@ fn update_interpolation(state: &mut ClientState, dt: f64, now_ms: f64) {
                         x: tx,
                         y: ty,
                         angle: ta,
+                        moving: false,
                     },
                 );
             }
@@ -843,10 +958,10 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
                         x: ex,
                         y: ey - 16.0,
                         text: format!("-{}", ev.value),
-                        color: if stage == StageId::Frontline1944 {
-                            "#fde047".to_string()
-                        } else {
+                        color: if stage == StageId::NeonCyber {
                             "#ff2a85".to_string()
+                        } else {
+                            "#fde047".to_string()
                         },
                         life: 0.75,
                         max_life: 0.75,
@@ -930,6 +1045,7 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
                     2 => "HEAVY MG!".to_string(),
                     3 => "HASTE POTION!".to_string(),
                     4 => "ARCANE BOUNCE!".to_string(),
+                    5 => "INFINITE RANGE!".to_string(),
                     v if ev.color == "#00f5ff" => format!("+{v} ARMOR"),
                     v => format!("+{v} HP"),
                 };
@@ -1014,7 +1130,16 @@ fn process_effects_and_particles(state: &mut ClientState, dt: f64) {
     state.damage_vignette = (state.damage_vignette - 1.8 * dt).max(0.0);
 }
 
-fn draw_arena_floor(ctx: &CanvasRenderingContext2d, stage: StageId) {
+fn draw_arena_floor(
+    ctx: &CanvasRenderingContext2d,
+    stage: StageId,
+    sprites: &SpriteAtlas,
+    cam_x: f64,
+    cam_y: f64,
+    view_w: f64,
+    view_h: f64,
+    now_ms: f64,
+) {
     ctx.set_shadow_blur(0.0);
     match stage {
         StageId::NeonCyber => {
@@ -1046,11 +1171,9 @@ fn draw_arena_floor(ctx: &CanvasRenderingContext2d, stage: StageId) {
             ctx.restore();
         }
         StageId::Frontline1944 => {
-            // Cartoonist olive battlefield floor + dirt patches + grass tufts + comic border
             ctx.set_fill_style_str("#566840");
             ctx.fill_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
 
-            // Subtle comic battlefield terrain patches
             ctx.set_fill_style_str("#695b3f");
             let dirt_patches = [
                 (220.0, 180.0, 95.0, 52.0),
@@ -1063,7 +1186,6 @@ fn draw_arena_floor(ctx: &CanvasRenderingContext2d, stage: StageId) {
                 ctx.fill_rect(px, py, rw, rh);
             }
 
-            // Comic grass tuft accents
             ctx.set_stroke_style_str("#3c4c2a");
             ctx.set_line_width(2.0);
             let mut gx = 90.0;
@@ -1080,7 +1202,6 @@ fn draw_arena_floor(ctx: &CanvasRenderingContext2d, stage: StageId) {
                 gx += 210.0;
             }
 
-            // Thick comic trench border
             ctx.set_stroke_style_str("#7c542b");
             ctx.set_line_width(10.0);
             ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
@@ -1089,44 +1210,158 @@ fn draw_arena_floor(ctx: &CanvasRenderingContext2d, stage: StageId) {
             ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
         }
         StageId::ArcanePixel => {
-            // 8-bit retro stone dungeon tile floor
-            ctx.set_fill_style_str("#1b1829");
+            // Authentic 0x72_DungeonTilesetII_v1.7 dark warm stone dungeon tiles (16x16 @ 3x = 48x48)
+            ctx.set_fill_style_str("#2a2229");
             ctx.fill_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
 
-            let tile = 64.0;
-            let mut tx = 0;
-            while (tx as f64) * tile < ARENA_WIDTH as f64 {
-                let mut ty = 0;
-                while (ty as f64) * tile < ARENA_HEIGHT as f64 {
-                    let x = tx as f64 * tile;
-                    let y = ty as f64 * tile;
-                    if (tx + ty) % 2 == 0 {
-                        ctx.set_fill_style_str("#231f36");
-                        ctx.fill_rect(x + 2.0, y + 2.0, tile - 4.0, tile - 4.0);
-                    }
-                    // Tiny pixel crack detail
-                    if (tx * 7 + ty * 13) % 5 == 0 {
-                        ctx.set_fill_style_str("#131020");
-                        ctx.fill_rect(x + 16.0, y + 20.0, 12.0, 4.0);
-                        ctx.fill_rect(x + 24.0, y + 24.0, 4.0, 8.0);
-                    }
-                    ty += 1;
+            let Some(atlas) = sprites.dungeon_ready() else {
+                ctx.set_stroke_style_str("#54454d");
+                ctx.set_line_width(6.0);
+                ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
+                return;
+            };
+
+            let t = 48.0_f64;
+            let floor_tiles: [(f64, f64); 8] = [
+                (16.0, 64.0), // floor_1 (clean)
+                (32.0, 64.0), // floor_2
+                (48.0, 64.0), // floor_3
+                (16.0, 80.0), // floor_4
+                (32.0, 80.0), // floor_5 (clean)
+                (48.0, 80.0), // floor_6
+                (16.0, 96.0), // floor_7
+                (32.0, 96.0), // floor_8
+            ];
+
+            let min_col = ((cam_x - view_w * 0.5 - t) / t).floor().max(0.0) as i32;
+            let max_col = ((cam_x + view_w * 0.5 + t) / t)
+                .ceil()
+                .min((ARENA_WIDTH as f64 / t).ceil()) as i32;
+            let min_row = ((cam_y - view_h * 0.5 - t) / t).floor().max(0.0) as i32;
+            let max_row = ((cam_y + view_h * 0.5 + t) / t)
+                .ceil()
+                .min((ARENA_HEIGHT as f64 / t).ceil()) as i32;
+
+            ctx.save();
+            ctx.begin_path();
+            ctx.rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
+            ctx.clip();
+            for row in min_row..max_row {
+                for col in min_col..max_col {
+                    let h = ((col.wrapping_mul(73856093) ^ row.wrapping_mul(19349663)) & 0x7fff) % 24;
+                    let idx = match h {
+                        0..=9 => 0,
+                        10..=15 => 4,
+                        16..=17 => 1,
+                        18 => 2,
+                        19 => 3,
+                        20 => 5,
+                        21 => 6,
+                        _ => 7,
+                    };
+                    let (sx, sy) = floor_tiles[idx];
+                    draw_atlas_tile(
+                        ctx,
+                        atlas,
+                        sx,
+                        sy,
+                        16.0,
+                        16.0,
+                        col as f64 * t,
+                        row as f64 * t,
+                        t,
+                        t,
+                    );
                 }
-                tx += 1;
             }
 
-            // Pixel castle perimeter wall
-            ctx.set_stroke_style_str("#4b436e");
-            ctx.set_line_width(8.0);
-            ctx.stroke_rect(0.0, 0.0, ARENA_WIDTH as f64, ARENA_HEIGHT as f64);
-            ctx.set_stroke_style_str("#0d0b14");
-            ctx.set_line_width(3.0);
-            ctx.stroke_rect(4.0, 4.0, ARENA_WIDTH as f64 - 8.0, ARENA_HEIGHT as f64 - 8.0);
+            // Scenic floor details: stairs & skulls
+            draw_atlas_tile(ctx, atlas, 80.0, 192.0, 16.0, 16.0, 48.0, 476.0, t, t);
+            draw_atlas_tile(ctx, atlas, 80.0, 192.0, 16.0, 16.0, ARENA_WIDTH as f64 - 96.0, 476.0, t, t);
+            for (sx, sy) in [(160.0, 96.0), (1390.0, 860.0), (680.0, 510.0), (920.0, 460.0)] {
+                draw_atlas_tile(ctx, atlas, 288.0, 432.0, 16.0, 16.0, sx, sy, 30.0, 30.0);
+            }
+            ctx.restore();
+
+            // Perimeter 0x72 brick walls + banners & animated fountains on top wall
+            let anim_f = ((now_ms / 180.0) as usize) % 3;
+            let banners: [(f64, f64); 4] = [
+                (16.0, 32.0), // red
+                (32.0, 32.0), // blue
+                (16.0, 48.0), // green
+                (32.0, 48.0), // yellow
+            ];
+
+            let cols = (ARENA_WIDTH as f64 / t).ceil() as i32;
+            for col in (min_col - 1).max(0)..=(max_col + 1).min(cols) {
+                let dx = col as f64 * t;
+                if dx >= ARENA_WIDTH as f64 {
+                    continue;
+                }
+                let dw = (ARENA_WIDTH as f64 - dx).min(t);
+                let sw = 16.0 * (dw / t);
+
+                // Top wall (top cap + brick face)
+                draw_atlas_tile(ctx, atlas, 32.0, 0.0, sw, 16.0, dx, -t * 2.0, dw, t);
+                draw_atlas_tile(ctx, atlas, 32.0, 16.0, sw, 16.0, dx, -t, dw, t);
+
+                if dw >= t - 1.0 {
+                    if col % 8 == 3 {
+                        let (bx, by) = banners[((col / 8) as usize) % banners.len()];
+                        draw_atlas_tile(ctx, atlas, bx, by, 16.0, 16.0, dx, -t, t, t);
+                    } else if col % 8 == 6 {
+                        let is_red = (col / 8) % 2 == 0;
+                        let fx = 64.0 + (anim_f as f64) * 16.0;
+                        let mid_y = if is_red { 16.0 } else { 48.0 };
+                        let bas_y = if is_red { 32.0 } else { 64.0 };
+                        draw_atlas_tile(ctx, atlas, fx, mid_y, 16.0, 16.0, dx, -t, t, t);
+                        draw_atlas_tile(ctx, atlas, fx, bas_y, 16.0, 16.0, dx, 0.0, t, t);
+                    }
+                }
+
+                // Bottom wall
+                draw_atlas_tile(ctx, atlas, 32.0, 0.0, sw, 16.0, dx, ARENA_HEIGHT as f64, dw, t);
+                draw_atlas_tile(
+                    ctx,
+                    atlas,
+                    32.0,
+                    16.0,
+                    sw,
+                    16.0,
+                    dx,
+                    ARENA_HEIGHT as f64 + t,
+                    dw,
+                    t,
+                );
+            }
+
+            let rows = (ARENA_HEIGHT as f64 / t).ceil() as i32;
+            for row in (min_row - 1).max(0)..=(max_row + 1).min(rows) {
+                let dy = row as f64 * t;
+                if dy >= ARENA_HEIGHT as f64 {
+                    continue;
+                }
+                let dh = (ARENA_HEIGHT as f64 - dy).min(t);
+                let sh = 16.0 * (dh / t);
+                draw_atlas_tile(ctx, atlas, 32.0, 16.0, 16.0, sh, -t, dy, t, dh);
+                draw_atlas_tile(
+                    ctx,
+                    atlas,
+                    32.0,
+                    16.0,
+                    16.0,
+                    sh,
+                    ARENA_WIDTH as f64,
+                    dy,
+                    t,
+                    dh,
+                );
+            }
         }
     }
 }
 
-fn draw_obstacles(ctx: &CanvasRenderingContext2d, stage: StageId, now_ms: f64) {
+fn draw_obstacles(ctx: &CanvasRenderingContext2d, stage: StageId, sprites: &SpriteAtlas) {
     ctx.set_shadow_blur(0.0);
     match stage {
         StageId::NeonCyber => {
@@ -1150,7 +1385,6 @@ fn draw_obstacles(ctx: &CanvasRenderingContext2d, stage: StageId, now_ms: f64) {
                 let oh = obs.h as f64;
 
                 if idx == 0 || ow < 60.0 {
-                    // Cartoon Wooden Ammo Crates / Barricades
                     ctx.set_fill_style_str("#9c6631");
                     ctx.fill_rect(ox, oy, ow, oh);
                     ctx.set_fill_style_str("#b77d42");
@@ -1169,7 +1403,6 @@ fn draw_obstacles(ctx: &CanvasRenderingContext2d, stage: StageId, now_ms: f64) {
                     ctx.set_line_width(3.0);
                     ctx.stroke_rect(ox, oy, ow, oh);
                 } else {
-                    // Cartoon Stacked Sandbag Barriers
                     ctx.set_fill_style_str("#c9b382");
                     ctx.fill_rect(ox, oy, ow, oh);
                     ctx.set_fill_style_str("#ab9464");
@@ -1192,58 +1425,93 @@ fn draw_obstacles(ctx: &CanvasRenderingContext2d, stage: StageId, now_ms: f64) {
             }
         }
         StageId::ArcanePixel => {
-            let torch_flicker = ((now_ms * 0.01).sin() > 0.0) as i32;
+            let Some(atlas) = sprites.dungeon_ready() else {
+                for obs in stage.obstacles() {
+                    ctx.set_fill_style_str("#4a3f46");
+                    ctx.fill_rect(obs.x as f64, obs.y as f64, obs.w as f64, obs.h as f64);
+                }
+                return;
+            };
+
+            let banners: [(f64, f64); 4] = [
+                (16.0, 32.0),
+                (32.0, 32.0),
+                (16.0, 48.0),
+                (32.0, 48.0),
+            ];
+
             for (idx, obs) in stage.obstacles().iter().enumerate() {
                 let ox = obs.x as f64;
                 let oy = obs.y as f64;
                 let ow = obs.w as f64;
                 let oh = obs.h as f64;
 
-                // 8-bit dungeon stone masonry wall
-                ctx.set_fill_style_str("#3d3559");
-                ctx.fill_rect(ox, oy, ow, oh);
+                // Ground drop shadow for crisp hitbox clarity
+                ctx.set_fill_style_str("rgba(10, 8, 14, 0.48)");
+                ctx.fill_rect(ox + 4.0, oy + 6.0, ow, oh);
 
-                // Top-left bevel highlight & bottom-right pixel shadow
-                ctx.set_fill_style_str("#6d6399");
-                ctx.fill_rect(ox, oy, ow, 4.0);
-                ctx.fill_rect(ox, oy, 4.0, oh);
-                ctx.set_fill_style_str("#1b162b");
-                ctx.fill_rect(ox, oy + oh - 4.0, ow, 4.0);
-                ctx.fill_rect(ox + ow - 4.0, oy, 4.0, oh);
+                if ow >= oh {
+                    // Horizontal dungeon brick corridor wall (3/4 top cap + masonry face)
+                    let seg = 36.0;
+                    let count = (ow / seg).ceil() as usize;
+                    for i in 0..count {
+                        let dx = ox + i as f64 * seg;
+                        let dw = (ox + ow - dx).min(seg);
+                        let sw = 16.0 * (dw / seg);
+                        let cap_sx = if i == 0 {
+                            16.0
+                        } else if i + 1 == count {
+                            48.0
+                        } else {
+                            32.0
+                        };
+                        draw_atlas_tile(ctx, atlas, cap_sx, 0.0, sw, 16.0, dx, oy - 18.0, dw, 22.0);
+                        draw_atlas_tile(ctx, atlas, cap_sx, 16.0, sw, 16.0, dx, oy, dw, oh);
 
-                // Pixel brick seams
-                ctx.set_fill_style_str("#29233d");
-                let mut bx = ox + 28.0;
-                while bx < ox + ow - 8.0 {
-                    ctx.fill_rect(bx, oy + 4.0, 4.0, oh - 8.0);
-                    bx += 32.0;
-                }
-                let mut by = oy + 24.0;
-                while by < oy + oh - 8.0 {
-                    ctx.fill_rect(ox + 4.0, by, ow - 8.0, 4.0);
-                    by += 28.0;
-                }
-
-                // Pixel outline
-                ctx.set_stroke_style_str("#0d0b14");
-                ctx.set_line_width(3.0);
-                ctx.stroke_rect(ox, oy, ow, oh);
-
-                // Pixel torches on vertical gate walls
-                if idx >= 4 {
-                    let tx = ox + ow * 0.5;
-                    let ty = oy + oh * 0.5;
-                    ctx.set_fill_style_str("#f97316");
-                    ctx.fill_rect(tx - 6.0, ty - 6.0, 12.0, 12.0);
-                    ctx.set_fill_style_str(if torch_flicker == 1 { "#fde047" } else { "#fb923c" });
-                    ctx.fill_rect(tx - 3.0, ty - 9.0, 6.0, 8.0);
+                        if dw >= seg - 1.0 && i == count / 2 {
+                            let (bx, by) = banners[idx % banners.len()];
+                            draw_atlas_tile(ctx, atlas, bx, by, 16.0, 16.0, dx, oy, dw, oh);
+                        } else if dw >= seg - 1.0 && i == 2 {
+                            draw_atlas_tile(ctx, atlas, 64.0, 80.0, 16.0, 16.0, dx, oy, dw, oh);
+                        }
+                    }
+                } else {
+                    // Vertical center stone gate with 0x72 column caps
+                    let seg = 32.0;
+                    let mut y = oy;
+                    while y < oy + oh {
+                        let dh = (oy + oh - y).min(seg);
+                        let sh = 16.0 * (dh / seg);
+                        draw_atlas_tile(ctx, atlas, 32.0, 16.0, 16.0, sh, ox, y, ow, dh);
+                        y += seg;
+                    }
+                    // Column stone caps at top & bottom ends
+                    draw_atlas_tile(ctx, atlas, 80.0, 80.0, 16.0, 48.0, ox - 4.0, oy - 24.0, ow + 8.0, 72.0);
+                    draw_atlas_tile(
+                        ctx,
+                        atlas,
+                        80.0,
+                        80.0,
+                        16.0,
+                        48.0,
+                        ox - 4.0,
+                        oy + oh - 58.0,
+                        ow + 8.0,
+                        72.0,
+                    );
                 }
             }
         }
     }
 }
 
-fn draw_pickups(ctx: &CanvasRenderingContext2d, pickups: &[PickupState], now_ms: f64) {
+fn draw_pickups(
+    ctx: &CanvasRenderingContext2d,
+    stage: StageId,
+    sprites: &SpriteAtlas,
+    pickups: &[PickupState],
+    now_ms: f64,
+) {
     ctx.set_shadow_blur(0.0);
     for pk in pickups {
         let bob = (now_ms * 0.005 + pk.id as f64).sin() * 3.0;
@@ -1252,6 +1520,34 @@ fn draw_pickups(ctx: &CanvasRenderingContext2d, pickups: &[PickupState], now_ms:
         let r = PICKUP_RADIUS as f64;
 
         ctx.save();
+        if stage == StageId::ArcanePixel {
+            if let Some(atlas) = sprites.dungeon_ready() {
+                // Ground shadow & subtle pixel sparkle ring
+                ctx.set_fill_style_str("rgba(10, 8, 14, 0.45)");
+                ctx.begin_path();
+                let _ = ctx.arc(px, pk.y as f64 + 14.0, 12.0, 0.0, PI * 2.0);
+                ctx.fill();
+
+                let (sx, sy, ring_col) = match pk.kind {
+                    PickupKind::PhaseBoost => (320.0, 336.0, "#4ade80"),    // flask_big_green
+                    PickupKind::Ricochet => (304.0, 336.0, "#60a5fa"),      // flask_big_blue
+                    PickupKind::InfiniteRange => (336.0, 336.0, "#facc15"), // flask_big_yellow (Ramuan Emas)
+                    PickupKind::Heal => (288.0, 336.0, "#f87171"),          // flask_big_red
+                    _ => (336.0, 336.0, "#facc15"),
+                };
+                let pulse = 0.35 + 0.25 * (now_ms * 0.008 + pk.id as f64).sin();
+                ctx.set_global_alpha(pulse);
+                ctx.set_stroke_style_str(ring_col);
+                ctx.set_line_width(2.0);
+                ctx.stroke_rect(px - 18.0, py - 18.0, 36.0, 36.0);
+                ctx.set_global_alpha(1.0);
+
+                draw_atlas_tile(ctx, atlas, sx, sy, 16.0, 16.0, px - 20.0, py - 20.0, 40.0, 40.0);
+                ctx.restore();
+                continue;
+            }
+        }
+
         match pk.kind {
             PickupKind::Heal => {
                 ctx.set_stroke_style_str("#39ff14");
@@ -1291,7 +1587,6 @@ fn draw_pickups(ctx: &CanvasRenderingContext2d, pickups: &[PickupState], now_ms:
                 ctx.fill();
             }
             PickupKind::PlasmaShield => {
-                // Cartoonist WW2 Armor Vest
                 ctx.set_fill_style_str("#3b82f6");
                 ctx.set_stroke_style_str("#181818");
                 ctx.set_line_width(2.6);
@@ -1310,7 +1605,6 @@ fn draw_pickups(ctx: &CanvasRenderingContext2d, pickups: &[PickupState], now_ms:
                 ctx.fill_rect(px - 5.0, py - 2.0, 10.0, 4.0);
             }
             PickupKind::HyperCore => {
-                // Cartoonist WW2 Heavy MG Brass Ammo Box
                 ctx.set_fill_style_str("#d97706");
                 ctx.set_stroke_style_str("#181818");
                 ctx.set_line_width(2.6);
@@ -1323,28 +1617,43 @@ fn draw_pickups(ctx: &CanvasRenderingContext2d, pickups: &[PickupState], now_ms:
                 ctx.fill_rect(px + 4.0, py - 4.0, 4.0, 8.0);
             }
             PickupKind::PhaseBoost => {
-                // 8-bit Pixel Haste Potion
-                ctx.set_fill_style_str("#0d0b14");
+                ctx.set_fill_style_str("#181425");
                 ctx.fill_rect(px - 10.0, py - 12.0, 20.0, 24.0);
-                ctx.set_fill_style_str("#94a3b8");
-                ctx.fill_rect(px - 4.0, py - 12.0, 8.0, 4.0);
-                ctx.set_fill_style_str("#e2e8f0");
-                ctx.fill_rect(px - 6.0, py - 8.0, 12.0, 4.0);
                 ctx.set_fill_style_str("#39ff14");
                 ctx.fill_rect(px - 8.0, py - 4.0, 16.0, 12.0);
-                ctx.set_fill_style_str("#bbf7d0");
-                ctx.fill_rect(px - 6.0, py - 2.0, 4.0, 4.0);
             }
             PickupKind::Ricochet => {
-                // 8-bit Pixel Arcane Spellbook
-                ctx.set_fill_style_str("#0d0b14");
+                ctx.set_fill_style_str("#181425");
                 ctx.fill_rect(px - 11.0, py - 12.0, 22.0, 24.0);
-                ctx.set_fill_style_str("#7e22ce");
+                ctx.set_fill_style_str("#60a5fa");
                 ctx.fill_rect(px - 9.0, py - 10.0, 18.0, 20.0);
-                ctx.set_fill_style_str("#facc15");
-                ctx.fill_rect(px - 9.0, py - 10.0, 4.0, 20.0);
-                ctx.set_fill_style_str("#e879f9");
-                ctx.fill_rect(px - 1.0, py - 4.0, 6.0, 8.0);
+            }
+            PickupKind::InfiniteRange => {
+                ctx.set_fill_style_str("#090f24");
+                ctx.set_stroke_style_str("#00f5ff");
+                ctx.set_line_width(2.5);
+                ctx.begin_path();
+                let _ = ctx.arc(px, py, r, 0.0, PI * 2.0);
+                ctx.fill();
+                ctx.stroke();
+
+                ctx.set_stroke_style_str("#fde047");
+                ctx.set_line_width(2.0);
+                ctx.begin_path();
+                ctx.move_to(px - r - 3.0, py);
+                ctx.line_to(px - 4.0, py);
+                ctx.move_to(px + 4.0, py);
+                ctx.line_to(px + r + 3.0, py);
+                ctx.move_to(px, py - r - 3.0);
+                ctx.line_to(px, py - 4.0);
+                ctx.move_to(px, py + 4.0);
+                ctx.line_to(px, py + r + 3.0);
+                ctx.stroke();
+
+                ctx.set_fill_style_str("#00f5ff");
+                ctx.begin_path();
+                let _ = ctx.arc(px, py, 3.5, 0.0, PI * 2.0);
+                ctx.fill();
             }
         }
         ctx.restore();
@@ -1411,7 +1720,6 @@ fn draw_bullets(
                 ctx.restore();
             }
             StageId::Frontline1944 => {
-                // Cartoon brass/tracer bullet with bold comic outline & smoke puff trail
                 ctx.save();
                 if dx * dx + dy * dy > 1.0 {
                     ctx.set_fill_style_str("rgba(226, 232, 240, 0.5)");
@@ -1429,18 +1737,16 @@ fn draw_bullets(
                 ctx.restore();
             }
             StageId::ArcanePixel => {
-                // 8-bit square pixel fireball / magic bolt
                 let s = (br * 1.5).round().max(6.0);
                 ctx.save();
+                ctx.set_fill_style_str("#181425");
+                ctx.fill_rect(bx - s - 2.0, by - s * 0.5 - 2.0, s * 2.0 + 4.0, s + 4.0);
+                ctx.fill_rect(bx - s * 0.5 - 2.0, by - s - 2.0, s + 4.0, s * 2.0 + 4.0);
                 ctx.set_fill_style_str(&b.color);
                 ctx.fill_rect(bx - s, by - s * 0.5, s * 2.0, s);
                 ctx.fill_rect(bx - s * 0.5, by - s, s, s * 2.0);
                 ctx.set_fill_style_str("#fff3b0");
                 ctx.fill_rect(bx - s * 0.45, by - s * 0.45, s * 0.9, s * 0.9);
-                if dx * dx + dy * dy > 1.0 {
-                    ctx.set_fill_style_str(&b.color);
-                    ctx.fill_rect(bx - dx * 1.8 - 2.0, by - dy * 1.8 - 2.0, 4.0, 4.0);
-                }
                 ctx.restore();
             }
         }
@@ -1517,7 +1823,6 @@ fn draw_soldier_ww2(
     let _ = ctx.translate(px, py);
     let _ = ctx.rotate(angle);
 
-    // Uniform shoulders (olive drab + squad color shoulder patches)
     ctx.set_fill_style_str("#4b5b37");
     ctx.set_stroke_style_str("#181818");
     ctx.set_line_width(2.5);
@@ -1530,7 +1835,6 @@ fn draw_soldier_ww2(
     ctx.fill_rect(-5.0, -r + 2.0, 10.0, 5.0);
     ctx.fill_rect(-5.0, r - 7.0, 10.0, 5.0);
 
-    // WW2 Rifle / Thompson SMG (wooden stock + steel barrel + optional Heavy MG drum)
     ctx.set_fill_style_str("#8b5a2b");
     ctx.set_stroke_style_str("#181818");
     ctx.set_line_width(1.8);
@@ -1538,7 +1842,6 @@ fn draw_soldier_ww2(
     ctx.stroke_rect(2.0, -3.5, 11.0, 7.0);
 
     if p.hyper_core_secs > 0.0 {
-        // Heavy MG drum & thick barrel
         ctx.set_fill_style_str("#272b30");
         ctx.fill_rect(12.0, -3.5, r + 4.0, 7.0);
         ctx.stroke_rect(12.0, -3.5, r + 4.0, 7.0);
@@ -1553,7 +1856,6 @@ fn draw_soldier_ww2(
         ctx.stroke_rect(12.0, -2.5, r + 2.0, 5.0);
     }
 
-    // Round WW2 Steel Helmet with comic highlight
     ctx.set_fill_style_str(if p.hit_flash_secs > 0.0 {
         "#ffffff"
     } else {
@@ -1566,7 +1868,6 @@ fn draw_soldier_ww2(
     ctx.fill();
     ctx.stroke();
 
-    // Comic helmet highlight arc
     ctx.set_stroke_style_str("#84a962");
     ctx.set_line_width(2.0);
     ctx.begin_path();
@@ -1580,67 +1881,162 @@ fn draw_soldier_ww2(
     ctx.restore();
 }
 
-fn draw_mage_pixel(
+fn draw_pixel_sprite(
     ctx: &CanvasRenderingContext2d,
+    sprites: &SpriteAtlas,
     p: &PlayerState,
     px: f64,
     py: f64,
     angle: f64,
-    my_id: Option<u32>,
+    moving: bool,
+    now_ms: f64,
 ) {
-    let r = PLAYER_RADIUS as f64;
     ctx.save();
     ctx.set_shadow_blur(0.0);
-    let _ = ctx.translate(px, py);
-    let _ = ctx.rotate(angle);
 
-    // 8-bit pixel dark outline + wizard robe shoulders
-    ctx.set_fill_style_str("#0d0b14");
-    ctx.fill_rect(-r, -r, r * 2.0, r * 2.0);
+    // Ground shadow
+    ctx.set_fill_style_str("rgba(10, 8, 14, 0.42)");
+    ctx.begin_path();
+    let _ = ctx.arc(px, py + 15.0, 14.0, 0.0, PI * 2.0);
+    ctx.fill();
 
-    ctx.set_fill_style_str(if p.hit_flash_secs > 0.0 {
-        "#ffffff"
+    let mut drew_sprite = false;
+
+    if p.skin >= 10 {
+        // 0x72 Dungeon Hero sprite (4-frame idle/run) + held 0x72 weapon
+        if let Some(atlas) = sprites.dungeon_ready() {
+            // (idle_x, run_x, y, sw, sh, weap_sx, weap_sy, weap_sw, weap_sh)
+            let (idle_x, run_x, sy, sw, sh, wsx, wsy, wsw, wsh) = match p.skin {
+                10 => (128.0, 192.0, 164.0, 16.0, 28.0, 340.0, 129.0, 8.0, 30.0),  // Wizard + green staff
+                11 => (128.0, 192.0, 100.0, 16.0, 28.0, 291.0, 137.0, 10.0, 22.0), // Knight + golden sword
+                12 => (128.0, 192.0, 4.0, 16.0, 28.0, 305.0, 195.0, 14.0, 26.0),   // Elf + bow
+                13 => (128.0, 192.0, 292.0, 16.0, 28.0, 324.0, 129.0, 8.0, 30.0),  // Dwarf + red staff
+                14 => (128.0, 192.0, 228.0, 16.0, 28.0, 340.0, 129.0, 8.0, 30.0),  // Lizard + green staff
+                _ => (368.0, 432.0, 321.0, 16.0, 23.0, 324.0, 129.0, 8.0, 30.0),   // Pumpkin + red staff
+            };
+            let frame = if moving {
+                ((now_ms / 100.0) as usize) % 4
+            } else {
+                ((now_ms / 200.0) as usize) % 4
+            };
+            let sx = (if moving { run_x } else { idle_x }) + (frame as f64) * 16.0;
+            let scale = 2.3;
+            let dw = sw * scale;
+            let dh = sh * scale;
+
+            ctx.save();
+            let _ = ctx.translate(px, py);
+            if angle.cos() < 0.0 {
+                let _ = ctx.scale(-1.0, 1.0);
+            }
+            draw_atlas_tile(
+                ctx,
+                atlas,
+                sx,
+                sy,
+                sw,
+                sh,
+                -dw * 0.5,
+                18.0 - dh,
+                dw,
+                dh,
+            );
+            ctx.restore();
+
+            // Draw held 0x72 weapon rotated toward aim angle
+            ctx.save();
+            let _ = ctx.translate(px + angle.cos() * 14.0, py + angle.sin() * 14.0);
+            let _ = ctx.rotate(angle + PI * 0.5);
+            let w_scale = 1.65;
+            let wdw = wsw * w_scale;
+            let wdh = wsh * w_scale;
+            draw_atlas_tile(ctx, atlas, wsx, wsy, wsw, wsh, -wdw * 0.5, -wdh * 0.72, wdw, wdh);
+            ctx.restore();
+
+            drew_sprite = true;
+        }
     } else {
-        &p.color
-    });
-    ctx.fill_rect(-r + 3.0, -r + 3.0, r * 2.0 - 6.0, r * 2.0 - 6.0);
+        // Original 16x16 4-way Chibi sprite
+        let a = angle.rem_euclid(2.0 * PI);
+        let (col, flip_x) = if (PI * 0.25..PI * 0.75).contains(&a) {
+            (0, false)
+        } else if (PI * 1.25..PI * 1.75).contains(&a) {
+            (1, false)
+        } else if (PI * 0.75..PI * 1.25).contains(&a) {
+            (2, true)
+        } else {
+            (2, false)
+        };
 
-    // Pixel Wooden Staff & Arcane Crystal
-    ctx.set_fill_style_str("#0d0b14");
-    ctx.fill_rect(4.0, 5.0, r + 10.0, 6.0);
-    ctx.set_fill_style_str("#7c4d2b");
-    ctx.fill_rect(6.0, 6.0, r + 4.0, 4.0);
+        let skin_idx = if sprites.skins.is_empty() {
+            0
+        } else {
+            (p.skin as usize) % sprites.skins.len()
+        };
 
-    let crystal_color = if p.ricochet_secs > 0.0 {
-        "#e879f9"
-    } else {
-        "#fde047"
-    };
-    ctx.set_fill_style_str(crystal_color);
-    ctx.fill_rect(r + 6.0, 3.0, 8.0, 10.0);
-    ctx.set_fill_style_str("#ffffff");
-    ctx.fill_rect(r + 8.0, 5.0, 4.0, 4.0);
+        if let Some(pair) = sprites.skins.get(skin_idx) {
+            let (img, row) = if moving {
+                (&pair.walk, ((now_ms / 110.0) as usize) % 4)
+            } else {
+                (&pair.idle, ((now_ms / 320.0) as usize) % 2)
+            };
 
-    // Pointed Pixel Wizard Hat + gold pixel band
-    ctx.set_fill_style_str("#251c3d");
-    ctx.fill_rect(-12.0, -12.0, 24.0, 24.0);
-    ctx.set_fill_style_str("#facc15");
-    ctx.fill_rect(-8.0, -8.0, 16.0, 16.0);
-    ctx.set_fill_style_str("#3b2d63");
-    ctx.fill_rect(-6.0, -6.0, 12.0, 12.0);
-    ctx.set_fill_style_str("#56418f");
-    ctx.fill_rect(-3.0, -3.0, 6.0, 6.0);
+            if img.complete() && img.natural_width() >= 48 {
+                ctx.save();
+                ctx.set_image_smoothing_enabled(false);
+                let _ = ctx.translate(px, py);
+                if flip_x {
+                    let _ = ctx.scale(-1.0, 1.0);
+                }
+                let sx = (col as f64) * 16.0;
+                let sy = (row as f64) * 16.0;
+                let _ = ctx
+                    .draw_image_with_html_image_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
+                        img, sx, sy, 16.0, 16.0, -24.0, -26.0, 48.0, 48.0,
+                    );
+                ctx.restore();
+                drew_sprite = true;
+            }
+        }
 
-    if !p.is_bot && Some(p.id) == my_id {
-        ctx.set_fill_style_str("#ffffff");
-        ctx.fill_rect(-2.0, -2.0, 4.0, 4.0);
+        // Crisp 16-bit floating aim crystal for chibi heroes
+        let orb_x = px + angle.cos() * 23.0;
+        let orb_y = py + angle.sin() * 23.0;
+        let orb_col = if p.ricochet_secs > 0.0 {
+            "#60a5fa"
+        } else if p.infinite_range_secs > 0.0 {
+            "#facc15"
+        } else {
+            &p.color
+        };
+        ctx.set_fill_style_str("#181425");
+        ctx.fill_rect(orb_x - 5.0, orb_y - 5.0, 10.0, 10.0);
+        ctx.set_fill_style_str(orb_col);
+        ctx.fill_rect(orb_x - 3.0, orb_y - 3.0, 6.0, 6.0);
+        ctx.set_fill_style_str("#fff3b0");
+        ctx.fill_rect(orb_x - 1.5, orb_y - 1.5, 3.0, 3.0);
     }
+
+    if !drew_sprite {
+        let r = PLAYER_RADIUS as f64;
+        ctx.set_fill_style_str("#181425");
+        ctx.fill_rect(px - r, py - r, r * 2.0, r * 2.0);
+        ctx.set_fill_style_str(&p.color);
+        ctx.fill_rect(px - r + 3.0, py - r + 3.0, r * 2.0 - 6.0, r * 2.0 - 6.0);
+    }
+
+    if p.hit_flash_secs > 0.0 {
+        ctx.set_fill_style_str("rgba(255, 255, 255, 0.7)");
+        ctx.fill_rect(px - 18.0, py - 24.0, 36.0, 42.0);
+    }
+
     ctx.restore();
 }
 
 fn draw_players(
     ctx: &CanvasRenderingContext2d,
     stage: StageId,
+    sprites: &SpriteAtlas,
     players: &[PlayerState],
     render_players: &HashMap<u32, RenderPlayer>,
     my_id: Option<u32>,
@@ -1655,19 +2051,30 @@ fn draw_players(
             x: p.x as f64,
             y: p.y as f64,
             angle: p.angle as f64,
+            moving: false,
         });
         let px = rp.x;
         let py = rp.y;
         let r = PLAYER_RADIUS as f64;
 
         // Active buff auras
-        if p.rapid_fire_secs > 0.0 || p.hyper_core_secs > 0.0 || p.ricochet_secs > 0.0 {
-            let aura_color = if p.hyper_core_secs > 0.0 {
+        if p.rapid_fire_secs > 0.0
+            || p.hyper_core_secs > 0.0
+            || p.ricochet_secs > 0.0
+            || p.infinite_range_secs > 0.0
+        {
+            let aura_color = if p.infinite_range_secs > 0.0 {
+                if stage == StageId::ArcanePixel {
+                    "#facc15"
+                } else {
+                    "#00f5ff"
+                }
+            } else if p.hyper_core_secs > 0.0 {
                 "#ff4500"
             } else if p.rapid_fire_secs > 0.0 {
                 "#ffbe0b"
             } else {
-                "#c084fc"
+                "#60a5fa"
             };
             ctx.save();
             ctx.set_shadow_blur(0.0);
@@ -1678,7 +2085,7 @@ fn draw_players(
             for k in 0..4 {
                 let start = k as f64 * (PI * 0.5) + 0.15;
                 ctx.begin_path();
-                let _ = ctx.arc(0.0, 0.0, r + 6.0, start, start + 0.85);
+                let _ = ctx.arc(0.0, 0.0, r + 8.0, start, start + 0.85);
                 ctx.stroke();
             }
             ctx.restore();
@@ -1687,7 +2094,7 @@ fn draw_players(
         if p.phase_boost_secs > 0.0 {
             ctx.save();
             ctx.set_shadow_blur(0.0);
-            ctx.set_stroke_style_str("rgba(57, 255, 20, 0.8)");
+            ctx.set_stroke_style_str("rgba(74, 222, 128, 0.85)");
             ctx.set_line_width(2.0);
             ctx.stroke_rect(px - r - 6.0, py - r - 6.0, (r + 6.0) * 2.0, (r + 6.0) * 2.0);
             ctx.restore();
@@ -1696,7 +2103,9 @@ fn draw_players(
         match stage {
             StageId::NeonCyber => draw_drone_neon(ctx, p, px, py, rp.angle, my_id),
             StageId::Frontline1944 => draw_soldier_ww2(ctx, p, px, py, rp.angle, my_id),
-            StageId::ArcanePixel => draw_mage_pixel(ctx, p, px, py, rp.angle, my_id),
+            StageId::ArcanePixel => {
+                draw_pixel_sprite(ctx, sprites, p, px, py, rp.angle, rp.moving, now_ms)
+            }
         }
 
         // Spawn Shield or Armor/Plasma Shield ring
@@ -1716,7 +2125,7 @@ fn draw_players(
             ctx.set_shadow_blur(if stage == StageId::NeonCyber { 10.0 } else { 0.0 });
             ctx.set_line_width(2.4);
             ctx.begin_path();
-            let _ = ctx.arc(px, py, r + 8.0, 0.0, PI * 2.0);
+            let _ = ctx.arc(px, py, r + 9.0, 0.0, PI * 2.0);
             ctx.stroke();
             ctx.restore();
         }
@@ -1738,17 +2147,26 @@ fn draw_players(
             .unwrap_or((display_label.chars().count() as f64) * 8.0);
         let pill_w = (text_w + 14.0).max(48.0);
         let pill_h = 18.0;
+        let extra_h = if stage == StageId::ArcanePixel && p.skin >= 10 {
+            16.0
+        } else if stage == StageId::ArcanePixel {
+            6.0
+        } else {
+            0.0
+        };
+        let top_offset = r + 38.0 + extra_h;
+        let bar_offset = r + 14.0 + extra_h;
         let pill_x = px - pill_w * 0.5;
-        let pill_y = py - r - 38.0;
+        let pill_y = py - top_offset;
 
         ctx.set_fill_style_str("rgba(5, 10, 24, 0.86)");
         ctx.fill_rect(pill_x, pill_y, pill_w, pill_h);
-        ctx.set_stroke_style_str(if stage == StageId::Frontline1944 {
-            "#181818"
-        } else {
+        ctx.set_stroke_style_str(if stage == StageId::NeonCyber {
             &p.color
+        } else {
+            "#181425"
         });
-        ctx.set_line_width(if stage == StageId::Frontline1944 { 2.0 } else { 1.0 });
+        ctx.set_line_width(if stage == StageId::NeonCyber { 1.0 } else { 2.0 });
         ctx.stroke_rect(pill_x, pill_y, pill_w, pill_h);
 
         ctx.set_fill_style_str(if p.is_bot { "#cbd5e1" } else { "#ffffff" });
@@ -1765,18 +2183,18 @@ fn draw_players(
             "#ff2a55"
         };
         ctx.set_fill_style_str("rgba(15, 23, 42, 0.92)");
-        ctx.fill_rect(px - bar_w * 0.5, py - r - 14.0, bar_w, bar_h);
+        ctx.fill_rect(px - bar_w * 0.5, py - bar_offset, bar_w, bar_h);
         ctx.set_fill_style_str(hp_color);
-        ctx.fill_rect(px - bar_w * 0.5, py - r - 14.0, bar_w * hp_ratio, bar_h);
+        ctx.fill_rect(px - bar_w * 0.5, py - bar_offset, bar_w * hp_ratio, bar_h);
         ctx.set_stroke_style_str("#090f24");
         ctx.set_line_width(1.0);
-        ctx.stroke_rect(px - bar_w * 0.5, py - r - 14.0, bar_w, bar_h);
+        ctx.stroke_rect(px - bar_w * 0.5, py - bar_offset, bar_w, bar_h);
 
         if p.plasma_shield > 0 {
             let shield_ratio =
                 (p.plasma_shield as f64 / PLASMA_SHIELD_AMOUNT as f64).clamp(0.0, 1.0);
             ctx.set_fill_style_str("#3b82f6");
-            ctx.fill_rect(px - bar_w * 0.5, py - r - 18.0, bar_w * shield_ratio, 3.0);
+            ctx.fill_rect(px - bar_w * 0.5, py - bar_offset - 4.0, bar_w * shield_ratio, 3.0);
         }
         ctx.restore();
     }
@@ -1847,11 +2265,11 @@ fn draw_effects(
         ctx.set_global_alpha(alpha);
         ctx.set_font("bold 14px monospace");
         ctx.set_text_align("center");
-        if stage == StageId::Frontline1944 {
-            ctx.set_stroke_style_str("#181818");
+        if stage != StageId::NeonCyber {
+            ctx.set_stroke_style_str("#181425");
             ctx.set_line_width(3.0);
             let _ = ctx.stroke_text(&ft.text, ft.x, ft.y);
-        } else if stage == StageId::NeonCyber {
+        } else {
             ctx.set_shadow_color(&ft.color);
             ctx.set_shadow_blur(8.0);
         }
@@ -1911,7 +2329,7 @@ fn draw_crosshair(ctx: &CanvasRenderingContext2d, mx: f64, my: f64, stage: Stage
             ctx.stroke();
         }
         StageId::ArcanePixel => {
-            ctx.set_fill_style_str("#0d0b14");
+            ctx.set_fill_style_str("#181425");
             ctx.fill_rect(mx - 10.0, my - 10.0, 20.0, 20.0);
             ctx.set_stroke_style_str("#facc15");
             ctx.set_line_width(2.0);
@@ -1923,7 +2341,12 @@ fn draw_crosshair(ctx: &CanvasRenderingContext2d, mx: f64, my: f64, stage: Stage
     ctx.restore();
 }
 
-fn update_hud(doc: &Document, my_player: Option<&PlayerState>, stage: StageId) {
+fn update_hud(
+    doc: &Document,
+    my_player: Option<&PlayerState>,
+    stage: StageId,
+    last_buff_sig: &mut String,
+) {
     if let Some(stage_el) = doc.get_element_by_id("hud-stage") {
         stage_el.set_text_content(Some(stage.display_name()));
     }
@@ -1982,6 +2405,14 @@ fn update_hud(doc: &Document, my_player: Option<&PlayerState>, stage: StageId) {
             };
             weapon_el.set_text_content(Some(&w_text));
         }
+        if let Some(range_el) = doc.get_element_by_id("hud-range") {
+            let r_text = if p.infinite_range_secs > 0.0 {
+                format!("∞ {:.1}s", p.infinite_range_secs)
+            } else {
+                "STD".to_string()
+            };
+            range_el.set_text_content(Some(&r_text));
+        }
         if let Some(score_el) = doc.get_element_by_id("hud-score") {
             score_el.set_text_content(Some(&p.score.to_string()));
         }
@@ -1992,6 +2423,55 @@ fn update_hud(doc: &Document, my_player: Option<&PlayerState>, stage: StageId) {
                 format!("{:.1}s", p.dash_cooldown)
             };
             dash_el.set_text_content(Some(&text));
+        }
+
+        // Active power-up icon badges in HUD (using 0x72 pixel flasks in Stage 3)
+        let mut active_buffs: Vec<(&'static str, String)> = Vec::new();
+        if stage == StageId::ArcanePixel && p.alive {
+            if p.phase_boost_secs > 0.0 {
+                active_buffs.push((
+                    "/spritesheets/0x72_DungeonTilesetII_v1.7/frames/flask_big_green.png",
+                    format!("HASTE {:.1}s", p.phase_boost_secs),
+                ));
+            }
+            if p.ricochet_secs > 0.0 {
+                active_buffs.push((
+                    "/spritesheets/0x72_DungeonTilesetII_v1.7/frames/flask_big_blue.png",
+                    format!("BOUNCE {:.1}s", p.ricochet_secs),
+                ));
+            }
+            if p.infinite_range_secs > 0.0 {
+                active_buffs.push((
+                    "/spritesheets/0x72_DungeonTilesetII_v1.7/frames/flask_big_yellow.png",
+                    format!("RANGE ∞ {:.1}s", p.infinite_range_secs),
+                ));
+            }
+        }
+        let sig: String = active_buffs
+            .iter()
+            .map(|(_, lbl)| lbl.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
+        if sig != *last_buff_sig {
+            *last_buff_sig = sig;
+            if let Some(buffs_el) = doc.get_element_by_id("hud-buffs") {
+                buffs_el.set_text_content(Some(""));
+                for (icon_src, label) in active_buffs {
+                    if let Ok(pill) = doc.create_element("div") {
+                        pill.set_class_name("buff-pill");
+                        if let Ok(img) = doc.create_element("img") {
+                            img.set_class_name("buff-icon");
+                            let _ = img.set_attribute("src", icon_src);
+                            let _ = pill.append_child(&img);
+                        }
+                        if let Ok(span) = doc.create_element("span") {
+                            span.set_text_content(Some(&label));
+                            let _ = pill.append_child(&span);
+                        }
+                        let _ = buffs_el.append_child(&pill);
+                    }
+                }
+            }
         }
     }
 }
@@ -2154,6 +2634,14 @@ fn render_frame(
             s.ui_dirty = false;
         }
 
+        let stage_now = if s.joined {
+            s.current_stage
+        } else {
+            s.selected_stage
+        };
+        let my_snapshot = s.players.iter().find(|p| Some(p.id) == s.my_id).cloned();
+        update_hud(doc, my_snapshot.as_ref(), stage_now, &mut s.last_buff_sig);
+
         if s.shake_intensity > 0.2 {
             let sx = (s.next_rand() - 0.5) * 2.0 * s.shake_intensity;
             let sy = (s.next_rand() - 0.5) * 2.0 * s.shake_intensity;
@@ -2175,7 +2663,7 @@ fn render_frame(
     let bg_color = match stage {
         StageId::NeonCyber => "#050811",
         StageId::Frontline1944 => "#323a25",
-        StageId::ArcanePixel => "#0f0c18",
+        StageId::ArcanePixel => "#18141c",
     };
     ctx.set_shadow_blur(0.0);
     ctx.set_fill_style_str(bg_color);
@@ -2183,20 +2671,26 @@ fn render_frame(
 
     ctx.save();
     let _ = ctx.translate(offset_x, offset_y);
-    draw_arena_floor(ctx, stage);
-    draw_obstacles(ctx, stage, now_ms);
-    draw_pickups(ctx, &s.pickups, now_ms);
+    draw_arena_floor(ctx, stage, &s.sprites, s.camera_x, s.camera_y, w_f, h_f, now_ms);
+    draw_obstacles(ctx, stage, &s.sprites);
+    draw_pickups(ctx, stage, &s.sprites, &s.pickups, now_ms);
     draw_afterimages(ctx, stage, &s.afterimages);
     draw_bullets(ctx, stage, &s.bullets, &s.render_bullets, &s.prev_bullets);
-    draw_players(ctx, stage, &s.players, &s.render_players, s.my_id, now_ms);
+    draw_players(
+        ctx,
+        stage,
+        &s.sprites,
+        &s.players,
+        &s.render_players,
+        s.my_id,
+        now_ms,
+    );
     draw_effects(ctx, stage, &s.particles, &s.rings, &s.floating_texts);
     ctx.restore();
 
     draw_damage_vignette(ctx, w_f, h_f, s.damage_vignette);
 
     let my_player = s.players.iter().find(|p| Some(p.id) == s.my_id);
-    update_hud(doc, my_player, stage);
-
     if let Some(p) = my_player {
         if !p.alive && s.joined {
             ctx.save();
@@ -2238,7 +2732,7 @@ fn main() {
     }
 
     let state = Rc::new(RefCell::new(ClientState::new()));
-    load_saved_nickname(&window, &doc);
+    load_saved_prefs(&state, &window, &doc);
     connect_websocket(Rc::clone(&state), &window, doc.clone());
     setup_events(Rc::clone(&state), &window, &doc, &canvas);
 

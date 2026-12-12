@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NEON BREACH — Cyber Top-Down Arena</title>
+  <title>GLITCH ARENA — Multi-World Top-Down Shooter</title>
   <link data-trunk rel="rust" data-wasm-opt="0" />
+  <link data-trunk rel="copy-dir" href="../spritesheets" />
   <style>
     * {
       box-sizing: border-box;
@@ -33,21 +34,54 @@
       cursor: none;
     }
 
-    #hud {
+    #hud-stack {
       position: fixed;
       top: 16px;
       left: 16px;
       z-index: 10;
       display: flex;
       flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    #hud {
+      display: flex;
+      flex-direction: column;
       gap: 6px;
       padding: 12px 16px;
-      min-width: 200px;
+      min-width: 205px;
       background: rgba(5, 10, 24, 0.78);
       border: 1px solid rgba(0, 245, 255, 0.35);
       border-radius: 8px;
       box-shadow: 0 0 18px rgba(0, 245, 255, 0.15);
-      pointer-events: none;
+    }
+
+    #hud-buffs {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .buff-pill {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      background: rgba(15, 12, 24, 0.88);
+      border: 1px solid rgba(250, 204, 21, 0.45);
+      border-radius: 6px;
+      color: #fef08a;
+    }
+
+    .buff-icon {
+      width: 24px;
+      height: 24px;
+      image-rendering: pixelated;
+      flex-shrink: 0;
     }
 
     .hud-row {
@@ -292,6 +326,81 @@
       letter-spacing: 0.04em;
     }
 
+    #char-picker {
+      margin-bottom: 14px;
+      text-align: left;
+    }
+
+    #char-picker.hidden {
+      display: none;
+    }
+
+    .char-picker-label {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: #c084fc;
+      margin-bottom: 8px;
+    }
+
+    .char-grid {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 8px;
+    }
+
+    @media (max-width: 640px) {
+      .char-grid {
+        grid-template-columns: repeat(4, 1fr);
+      }
+    }
+
+    .char-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      padding: 7px 4px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 7px;
+      cursor: pointer;
+      transition: transform 0.1s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .char-card:hover {
+      transform: translateY(-2px);
+      border-color: rgba(250, 204, 21, 0.65);
+    }
+
+    .char-card.selected {
+      border-color: #facc15;
+      background: rgba(250, 204, 21, 0.14);
+      box-shadow: 0 0 12px rgba(250, 204, 21, 0.3);
+    }
+
+    .chibi-preview {
+      width: 32px;
+      height: 32px;
+      background-size: 96px 64px;
+      background-position: 0 0;
+      background-repeat: no-repeat;
+      image-rendering: pixelated;
+    }
+
+    .hero-preview {
+      width: 24px;
+      height: 32px;
+      object-fit: contain;
+      image-rendering: pixelated;
+    }
+
+    .char-name {
+      font-size: 10px;
+      color: #e2e8f0;
+      letter-spacing: 0.04em;
+    }
+
     .join-title {
       margin: 0 0 6px;
       font-size: 28px;
@@ -371,43 +480,50 @@
 <body>
   <canvas id="game-canvas"></canvas>
 
-  <div id="hud">
-    <div class="hud-row">
-      <span class="hud-label">STAGE</span>
-      <span id="hud-stage" class="hud-value">NEON CYBER</span>
+  <div id="hud-stack">
+    <div id="hud">
+      <div class="hud-row">
+        <span class="hud-label">STAGE</span>
+        <span id="hud-stage" class="hud-value">NEON CYBER</span>
+      </div>
+      <div class="hud-row">
+        <span class="hud-label">AGENT</span>
+        <span id="hud-name" class="hud-value">-</span>
+      </div>
+      <div class="hud-row">
+        <span class="hud-label">LINK</span>
+        <span id="hud-status" class="hud-value offline">CONNECTING...</span>
+      </div>
+      <div class="hud-row">
+        <span class="hud-label">INTEGRITY</span>
+        <span id="hud-hp" class="hud-value">200 / 200</span>
+      </div>
+      <div class="hp-bar-track">
+        <div id="hud-hp-fill" style="width: 100%;"></div>
+        <div id="hud-shield-fill" style="width: 0%;"></div>
+      </div>
+      <div class="hud-row">
+        <span class="hud-label">WEAPON</span>
+        <span id="hud-weapon" class="hud-value">LV.1 (0/2)</span>
+      </div>
+      <div class="hud-row">
+        <span class="hud-label">RANGE</span>
+        <span id="hud-range" class="hud-value">STD</span>
+      </div>
+      <div class="hud-row">
+        <span class="hud-label">KILLS</span>
+        <span id="hud-score" class="hud-value">0</span>
+      </div>
+      <div class="hud-row">
+        <span class="hud-label">DASH</span>
+        <span id="hud-dash" class="hud-value">READY</span>
+      </div>
+      <div class="hud-row">
+        <span class="hud-label">AUDIO</span>
+        <span id="hud-audio" class="hud-value">ON</span>
+      </div>
     </div>
-    <div class="hud-row">
-      <span class="hud-label">AGENT</span>
-      <span id="hud-name" class="hud-value">-</span>
-    </div>
-    <div class="hud-row">
-      <span class="hud-label">LINK</span>
-      <span id="hud-status" class="hud-value offline">CONNECTING...</span>
-    </div>
-    <div class="hud-row">
-      <span class="hud-label">INTEGRITY</span>
-      <span id="hud-hp" class="hud-value">200 / 200</span>
-    </div>
-    <div class="hp-bar-track">
-      <div id="hud-hp-fill" style="width: 100%;"></div>
-      <div id="hud-shield-fill" style="width: 0%;"></div>
-    </div>
-    <div class="hud-row">
-      <span class="hud-label">WEAPON</span>
-      <span id="hud-weapon" class="hud-value">LV.1 (0/2)</span>
-    </div>
-    <div class="hud-row">
-      <span class="hud-label">KILLS</span>
-      <span id="hud-score" class="hud-value">0</span>
-    </div>
-    <div class="hud-row">
-      <span class="hud-label">DASH</span>
-      <span id="hud-dash" class="hud-value">READY</span>
-    </div>
-    <div class="hud-row">
-      <span class="hud-label">AUDIO</span>
-      <span id="hud-audio" class="hud-value">ON</span>
-    </div>
+    <div id="hud-buffs"></div>
   </div>
 
   <div id="leaderboard">
@@ -437,8 +553,25 @@
         </div>
         <div id="stage-pixel" class="stage-card" data-stage="pixel">
           <div class="stage-name" style="color: #c084fc;">ARCANE PIXEL</div>
-          <div class="stage-chassis">8-Bit Pixel Art • Dungeon Mage</div>
-          <div class="stage-buffs">Haste Potion • Arcane Bounce</div>
+          <div class="stage-chassis">0x72 Dungeon • Chibi &amp; Heroes</div>
+          <div class="stage-buffs">Haste • Bounce • Gold Range</div>
+        </div>
+      </div>
+      <div id="char-picker" class="hidden">
+        <div class="char-picker-label">PILIH KARAKTER DUNGEON (CHIBI &amp; HEROES)</div>
+        <div class="char-grid">
+          <div id="char-skin-0" class="char-card selected"><div class="chibi-preview" style="background-image:url('/spritesheets/1%20idle.png')"></div><span class="char-name">Hero</span></div>
+          <div id="char-skin-1" class="char-card"><div class="chibi-preview" style="background-image:url('/spritesheets/2%20idle.png')"></div><span class="char-name">Bunny</span></div>
+          <div id="char-skin-2" class="char-card"><div class="chibi-preview" style="background-image:url('/spritesheets/3%20idle.png')"></div><span class="char-name">Goblin</span></div>
+          <div id="char-skin-3" class="char-card"><div class="chibi-preview" style="background-image:url('/spritesheets/4%20idle.png')"></div><span class="char-name">Zombie</span></div>
+          <div id="char-skin-4" class="char-card"><div class="chibi-preview" style="background-image:url('/spritesheets/5%20idle.png')"></div><span class="char-name">Monk</span></div>
+          <div id="char-skin-5" class="char-card"><div class="chibi-preview" style="background-image:url('/spritesheets/6%20idle.png')"></div><span class="char-name">Cyclops</span></div>
+          <div id="char-skin-10" class="char-card"><img class="hero-preview" src="/spritesheets/0x72_DungeonTilesetII_v1.7/frames/wizzard_m_idle_anim_f0.png" alt="Wizard" /><span class="char-name">Wizard</span></div>
+          <div id="char-skin-11" class="char-card"><img class="hero-preview" src="/spritesheets/0x72_DungeonTilesetII_v1.7/frames/knight_m_idle_anim_f0.png" alt="Knight" /><span class="char-name">Knight</span></div>
+          <div id="char-skin-12" class="char-card"><img class="hero-preview" src="/spritesheets/0x72_DungeonTilesetII_v1.7/frames/elf_f_idle_anim_f0.png" alt="Elf" /><span class="char-name">Elf</span></div>
+          <div id="char-skin-13" class="char-card"><img class="hero-preview" src="/spritesheets/0x72_DungeonTilesetII_v1.7/frames/dwarf_m_idle_anim_f0.png" alt="Dwarf" /><span class="char-name">Dwarf</span></div>
+          <div id="char-skin-14" class="char-card"><img class="hero-preview" src="/spritesheets/0x72_DungeonTilesetII_v1.7/frames/lizard_m_idle_anim_f0.png" alt="Lizard" /><span class="char-name">Lizard</span></div>
+          <div id="char-skin-15" class="char-card"><img class="hero-preview" src="/spritesheets/0x72_DungeonTilesetII_v1.7/frames/pumpkin_dude_idle_anim_f0.png" alt="Pumpkin" /><span class="char-name">Pumpkin</span></div>
         </div>
       </div>
       <div id="join-error"></div>

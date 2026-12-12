@@ -13,12 +13,12 @@ use shared::{
     circle_rect_overlap, has_line_of_sight_for_stage, resolve_circle_obstacles_for_stage,
     sanitize_nickname, weapon_level_for_score, BulletState, ClientMsg, EffectEvent, EffectKind,
     KillEvent, PickupKind, PickupState, PlayerInput, PlayerState, ServerMsg, StageId, ALL_STAGES,
-    ARENA_HEIGHT, ARENA_WIDTH, BOT_FIRE_COOLDOWN_SECS, BULLET_RADIUS, BULLET_SPEED,
-    DASH_COOLDOWN_SECS, DASH_DURATION_SECS, DASH_SPEED, FIRE_COOLDOWN_SECS, HEAL_AMOUNT,
-    HYPER_CORE_BULLET_RADIUS, HYPER_CORE_DURATION_SECS, MAX_HP, OVERCLOCK_DURATION_SECS,
-    PHASE_BOOST_DURATION_SECS, PHASE_BOOST_SPEED_MULT, PICKUP_RADIUS, PLASMA_SHIELD_AMOUNT,
-    PLAYER_RADIUS, PLAYER_SPEED, RICOCHET_DURATION_SECS, SERVER_TICK_HZ, SPAWN_SHIELD_SECS,
-    TARGET_MIN_COMBATANTS,
+    ARENA_HEIGHT, ARENA_WIDTH, BOT_FIRE_COOLDOWN_SECS, BULLET_BASE_RANGE, BULLET_RADIUS,
+    BULLET_SPEED, DASH_COOLDOWN_SECS, DASH_DURATION_SECS, DASH_SPEED, FIRE_COOLDOWN_SECS,
+    HEAL_AMOUNT, HYPER_CORE_BULLET_RADIUS, HYPER_CORE_DURATION_SECS, INFINITE_RANGE_DURATION_SECS,
+    MAX_HP, OVERCLOCK_DURATION_SECS, PHASE_BOOST_DURATION_SECS, PHASE_BOOST_SPEED_MULT,
+    PICKUP_RADIUS, PIXEL_SKIN_COUNT, PLASMA_SHIELD_AMOUNT, PLAYER_RADIUS, PLAYER_SPEED,
+    RICOCHET_DURATION_SECS, SERVER_TICK_HZ, SPAWN_SHIELD_SECS, TARGET_MIN_COMBATANTS,
 };
 use std::{
     collections::HashMap,
@@ -128,6 +128,8 @@ struct Player {
     phase_boost_secs: f32,
     ricochet_secs: f32,
     weapon_level: u8,
+    infinite_range_secs: f32,
+    skin: u8,
     input: PlayerInput,
     ai_strafe_dir: f32,
     ai_strafe_timer: f32,
@@ -146,6 +148,8 @@ struct Bullet {
     bounces_left: u8,
     color: String,
     ttl: f32,
+    traveled: f32,
+    max_range: Option<f32>,
 }
 
 struct Pickup {
@@ -238,7 +242,7 @@ impl GameWorld {
         format!("Runner-{self_id}")
     }
 
-    fn join_player(&mut self, id: u32, raw_name: &str) {
+    fn join_player(&mut self, id: u32, raw_name: &str, skin: u8) {
         let colors = stage_colors(self.stage);
         let color = colors[(id as usize).saturating_sub(1) % colors.len()].to_string();
         let (x, y) = self.pick_spawn_point(id);
@@ -272,6 +276,8 @@ impl GameWorld {
                 phase_boost_secs: 0.0,
                 ricochet_secs: 0.0,
                 weapon_level: 1,
+                infinite_range_secs: 0.0,
+                skin: skin % PIXEL_SKIN_COUNT,
                 input: PlayerInput::default(),
                 ai_strafe_dir: 0.0,
                 ai_strafe_timer: 0.0,
@@ -327,12 +333,14 @@ impl GameWorld {
 
         let bot_names = stage_bot_names(self.stage);
         let colors = stage_colors(self.stage);
+        let bot_skins: [u8; 10] = [10, 1, 11, 2, 12, 13, 3, 14, 15, 0];
         let mut rng = rand::rng();
         while bot_ids.len() < desired_bots {
             let id = self.next_bot_id;
             self.next_bot_id += 1;
             let name = bot_names[self.next_bot_name_idx % bot_names.len()].to_string();
             let color = colors[self.next_bot_name_idx % colors.len()].to_string();
+            let skin = bot_skins[self.next_bot_name_idx % bot_skins.len()];
             self.next_bot_name_idx += 1;
             let (x, y) = self.pick_spawn_point(id);
 
@@ -364,6 +372,8 @@ impl GameWorld {
                     phase_boost_secs: 0.0,
                     ricochet_secs: 0.0,
                     weapon_level: 1,
+                    infinite_range_secs: 0.0,
+                    skin,
                     input: PlayerInput::default(),
                     ai_strafe_dir: if rng.random_bool(0.5) { 1.0 } else { -1.0 },
                     ai_strafe_timer: rng.random_range(0.4..1.4),
@@ -442,13 +452,19 @@ impl GameWorld {
             let move_x = cos_a * forward - sin_a * strafe;
             let move_y = sin_a * forward + cos_a * strafe;
 
+            let max_bot_shoot_dist = if bot.infinite_range_secs > 0.0 {
+                680.0
+            } else {
+                370.0
+            };
+
             bot.input = PlayerInput {
                 left: move_x < -0.25,
                 right: move_x > 0.25,
                 up: move_y < -0.25,
                 down: move_y > 0.25,
                 aim_angle: angle + bot.ai_aim_offset,
-                shoot: los && dist < 540.0,
+                shoot: los && dist < max_bot_shoot_dist,
                 dash: bot.hp <= 50 && bot.dash_cooldown <= 0.0 && los && rng.random_bool(0.05),
             };
         }
@@ -476,7 +492,14 @@ impl GameWorld {
                     if !occupied {
                         let id = self.next_pickup_id;
                         self.next_pickup_id += 1;
-                        let kind = if rng.random_bool(0.5) { kind_a } else { kind_b };
+                        let roll = rng.random_range(0..10);
+                        let kind = if roll < 3 {
+                            PickupKind::InfiniteRange
+                        } else if rng.random_bool(0.5) {
+                            kind_a
+                        } else {
+                            kind_b
+                        };
                         self.pickups.push(Pickup {
                             id,
                             x: px,
@@ -531,6 +554,10 @@ impl GameWorld {
                             p.ricochet_secs = RICOCHET_DURATION_SECS;
                             ("#c084fc", 4)
                         }
+                        PickupKind::InfiniteRange => {
+                            p.infinite_range_secs = INFINITE_RANGE_DURATION_SECS;
+                            ("#00f5ff", 5)
+                        }
                     };
                     self.pending_effects.push(EffectEvent {
                         x: pk.x,
@@ -584,6 +611,7 @@ impl GameWorld {
             player.hyper_core_secs = (player.hyper_core_secs - dt).max(0.0);
             player.phase_boost_secs = (player.phase_boost_secs - dt).max(0.0);
             player.ricochet_secs = (player.ricochet_secs - dt).max(0.0);
+            player.infinite_range_secs = (player.infinite_range_secs - dt).max(0.0);
 
             let mut dx = 0.0_f32;
             let mut dy = 0.0_f32;
@@ -673,6 +701,11 @@ impl GameWorld {
                     player.color.clone()
                 };
 
+                let (max_range, ttl) = if player.infinite_range_secs > 0.0 {
+                    (None, 5.0)
+                } else {
+                    (Some(BULLET_BASE_RANGE), BULLET_MAX_LIFETIME_SECS)
+                };
                 let muzzle_offset = PLAYER_RADIUS + radius + 4.0;
                 for &angle_offset in spreads {
                     let shot_angle = player.angle + angle_offset;
@@ -691,7 +724,9 @@ impl GameWorld {
                         damage,
                         bounces_left,
                         color: color.clone(),
-                        ttl: BULLET_MAX_LIFETIME_SECS,
+                        ttl,
+                        traveled: 0.0,
+                        max_range,
                     });
                 }
             }
@@ -716,6 +751,7 @@ impl GameWorld {
                 p.hyper_core_secs = 0.0;
                 p.phase_boost_secs = 0.0;
                 p.ricochet_secs = 0.0;
+                p.infinite_range_secs = 0.0;
             }
         }
 
@@ -727,11 +763,14 @@ impl GameWorld {
         for mut b in self.bullets.drain(..) {
             let prev_x = b.x;
             let prev_y = b.y;
-            b.x += b.vx * dt;
-            b.y += b.vy * dt;
+            let step_dx = b.vx * dt;
+            let step_dy = b.vy * dt;
+            b.x += step_dx;
+            b.y += step_dy;
+            b.traveled += (step_dx * step_dx + step_dy * step_dy).sqrt();
             b.ttl -= dt;
 
-            if b.ttl <= 0.0 {
+            if b.ttl <= 0.0 || b.max_range.is_some_and(|limit| b.traveled >= limit) {
                 continue;
             }
 
@@ -853,6 +892,7 @@ impl GameWorld {
                         target.hyper_core_secs = 0.0;
                         target.phase_boost_secs = 0.0;
                         target.ricochet_secs = 0.0;
+                        target.infinite_range_secs = 0.0;
                         victim_info = Some((
                             target.name.clone(),
                             target.color.clone(),
@@ -940,6 +980,8 @@ impl GameWorld {
                 phase_boost_secs: p.phase_boost_secs,
                 ricochet_secs: p.ricochet_secs,
                 weapon_level: p.weapon_level,
+                infinite_range_secs: p.infinite_range_secs,
+                skin: p.skin,
             })
             .collect();
         players.sort_by_key(|p| p.id);
@@ -1032,7 +1074,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             Message::Text(text) => {
                 if let Ok(client_msg) = serde_json::from_str::<ClientMsg>(text.as_str()) {
                     match client_msg {
-                        ClientMsg::Join { name, stage } => {
+                        ClientMsg::Join { name, stage, skin } => {
                             if let Some(prev_stage) = active_stage {
                                 if let Some(prev_room) = state.rooms.get(&prev_stage) {
                                     prev_room
@@ -1050,7 +1092,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 {
                                     let mut world =
                                         room.world.lock().expect("world mutex poisoned");
-                                    world.join_player(player_id, &name);
+                                    world.join_player(player_id, &name, skin);
                                 }
                                 let mut rx = room.snapshot_tx.subscribe();
                                 let tx = out_tx.clone();

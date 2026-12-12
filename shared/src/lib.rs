@@ -7,6 +7,8 @@ pub const BULLET_RADIUS: f32 = 5.0;
 pub const HYPER_CORE_BULLET_RADIUS: f32 = 8.0;
 pub const PLAYER_SPEED: f32 = 225.0;
 pub const BULLET_SPEED: f32 = 460.0;
+pub const BULLET_BASE_RANGE: f32 = 380.0;
+pub const INFINITE_RANGE_DURATION_SECS: f32 = 8.0;
 pub const MAX_HP: i32 = 200;
 pub const BULLET_DAMAGE: i32 = 25;
 pub const HYPER_CORE_DAMAGE: i32 = 45;
@@ -25,6 +27,7 @@ pub const DASH_DURATION_SECS: f32 = 0.16;
 pub const DASH_COOLDOWN_SECS: f32 = 1.8;
 pub const PICKUP_RADIUS: f32 = 14.0;
 pub const HEAL_AMOUNT: i32 = 70;
+pub const PIXEL_SKIN_COUNT: u8 = 16;
 pub const TARGET_MIN_COMBATANTS: usize = 5;
 pub const SERVER_TICK_HZ: u64 = 30;
 
@@ -194,6 +197,8 @@ pub enum ClientMsg {
         name: String,
         #[serde(default)]
         stage: StageId,
+        #[serde(default)]
+        skin: u8,
     },
     Input(PlayerInput),
 }
@@ -220,6 +225,8 @@ pub struct PlayerState {
     pub phase_boost_secs: f32,
     pub ricochet_secs: f32,
     pub weapon_level: u8,
+    pub infinite_range_secs: f32,
+    pub skin: u8,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +237,7 @@ pub enum PickupKind {
     HyperCore,
     PhaseBoost,
     Ricochet,
+    InfiniteRange,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -465,6 +473,8 @@ mod tests {
         assert_eq!(weapon_level_for_score(9), 4);
         assert_eq!(next_upgrade_score(1), Some(2));
         assert_eq!(next_upgrade_score(4), None);
+        assert!(BULLET_BASE_RANGE > 0.0);
+        assert!(INFINITE_RANGE_DURATION_SECS > 0.0);
     }
 
     #[test]
