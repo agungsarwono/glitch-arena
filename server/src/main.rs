@@ -1117,6 +1117,11 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                 }
                             }
                         }
+                        ClientMsg::Ping(ts) => {
+                            if let Ok(json) = serde_json::to_string(&ServerMsg::Pong(ts)) {
+                                let _ = out_tx.send(json);
+                            }
+                        }
                     }
                 }
             }

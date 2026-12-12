@@ -201,6 +201,7 @@ pub enum ClientMsg {
         skin: u8,
     },
     Input(PlayerInput),
+    Ping(f64),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -293,6 +294,7 @@ pub enum ServerMsg {
         arena_width: f32,
         arena_height: f32,
     },
+    Pong(f64),
     Snapshot {
         stage: StageId,
         players: Vec<PlayerState>,

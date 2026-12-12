@@ -1,7 +1,8 @@
 use shared::{
-    next_upgrade_score, sanitize_nickname, BulletState, ClientMsg, EffectEvent, EffectKind,
-    KillEvent, PickupKind, PickupState, PlayerInput, PlayerState, ServerMsg, StageId, ARENA_HEIGHT,
-    ARENA_WIDTH, MAX_HP, PICKUP_RADIUS, PIXEL_SKIN_COUNT, PLASMA_SHIELD_AMOUNT, PLAYER_RADIUS,
+    next_upgrade_score, resolve_circle_obstacles_for_stage, sanitize_nickname, BulletState,
+    ClientMsg, EffectEvent, EffectKind, KillEvent, PickupKind, PickupState, PlayerInput,
+    PlayerState, ServerMsg, StageId, ARENA_HEIGHT, ARENA_WIDTH, MAX_HP, PHASE_BOOST_SPEED_MULT,
+    PICKUP_RADIUS, PIXEL_SKIN_COUNT, PLASMA_SHIELD_AMOUNT, PLAYER_RADIUS, PLAYER_SPEED,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -216,6 +217,11 @@ struct ClientState {
     last_send_ms: f64,
     last_frame_ms: f64,
     last_afterimage_ms: f64,
+    last_ping_ms: f64,
+    ping_ms: Option<f64>,
+    fps: u32,
+    fps_frames: u32,
+    fps_window_start_ms: f64,
     mouse_x: f64,
     mouse_y: f64,
     camera_x: f64,
@@ -257,6 +263,11 @@ impl ClientState {
             last_send_ms: 0.0,
             last_frame_ms: 0.0,
             last_afterimage_ms: 0.0,
+            last_ping_ms: 0.0,
+            ping_ms: None,
+            fps: 60,
+            fps_frames: 0,
+            fps_window_start_ms: 0.0,
             mouse_x: 400.0,
             mouse_y: 300.0,
             camera_x: ARENA_WIDTH as f64 * 0.5,
@@ -315,7 +326,7 @@ impl ClientState {
 
     fn spawn_burst(&mut self, x: f64, y: f64, color: &str, count: usize, speed_max: f64, life: f64) {
         for i in 0..count {
-            if self.particles.len() >= 400 {
+            if self.particles.len() >= 220 {
                 break;
             }
             let angle = self.next_rand() * PI * 2.0;
@@ -532,6 +543,13 @@ fn connect_websocket(state: Rc<RefCell<ClientState>>, window: &Window, doc: Docu
                 match msg {
                     ServerMsg::Welcome { id, .. } => {
                         s.my_id = Some(id);
+                    }
+                    ServerMsg::Pong(sent_ms) => {
+                        let rtt = (js_sys::Date::now() - sent_ms).max(0.0);
+                        s.ping_ms = Some(match s.ping_ms {
+                            Some(prev) => prev * 0.6 + rtt * 0.4,
+                            None => rtt,
+                        });
                     }
                     ServerMsg::Snapshot {
                         stage,
@@ -822,6 +840,9 @@ fn lerp_angle(a: f64, b: f64, t: f64) -> f64 {
 
 fn update_interpolation(state: &mut ClientState, dt: f64, now_ms: f64) {
     let alpha_p = 1.0 - (-18.0 * dt).exp();
+    let stage = state.current_stage;
+    let my_id = state.my_id;
+    let input = state.input;
     let mut active_players = HashSet::with_capacity(state.players.len());
 
     let mut dash_afterimages = Vec::new();
@@ -830,20 +851,68 @@ fn update_interpolation(state: &mut ClientState, dt: f64, now_ms: f64) {
         let tx = p.x as f64;
         let ty = p.y as f64;
         let ta = p.angle as f64;
+        let is_local_predicted = Some(p.id) == my_id && p.alive && !p.dash_active && state.joined;
 
         match state.render_players.get_mut(&p.id) {
             Some(rp) if p.alive => {
-                let dist_sq = (tx - rp.x).powi(2) + (ty - rp.y).powi(2);
-                if dist_sq > 180.0 * 180.0 {
-                    rp.x = tx;
-                    rp.y = ty;
-                    rp.angle = ta;
-                    rp.moving = false;
+                if is_local_predicted {
+                    // Client-side prediction for instant 0ms local movement
+                    let mut dx = 0.0_f32;
+                    let mut dy = 0.0_f32;
+                    if input.left {
+                        dx -= 1.0;
+                    }
+                    if input.right {
+                        dx += 1.0;
+                    }
+                    if input.up {
+                        dy -= 1.0;
+                    }
+                    if input.down {
+                        dy += 1.0;
+                    }
+                    let len_sq = dx * dx + dy * dy;
+                    if len_sq > 0.0 {
+                        let inv = len_sq.sqrt().recip();
+                        let speed = if p.phase_boost_secs > 0.0 {
+                            PLAYER_SPEED * PHASE_BOOST_SPEED_MULT
+                        } else {
+                            PLAYER_SPEED
+                        };
+                        let mut nx = rp.x as f32 + dx * inv * speed * (dt as f32);
+                        let mut ny = rp.y as f32 + dy * inv * speed * (dt as f32);
+                        resolve_circle_obstacles_for_stage(stage, &mut nx, &mut ny, PLAYER_RADIUS);
+                        rp.x = nx as f64;
+                        rp.y = ny as f64;
+                        rp.moving = true;
+                    } else {
+                        rp.moving = false;
+                    }
+
+                    // Smooth reconciliation against authoritative server position
+                    let err_sq = (tx - rp.x).powi(2) + (ty - rp.y).powi(2);
+                    if err_sq > 140.0 * 140.0 {
+                        rp.x = tx;
+                        rp.y = ty;
+                    } else if err_sq > 4.0 {
+                        let recon = 1.0 - (-7.5 * dt).exp();
+                        rp.x += (tx - rp.x) * recon;
+                        rp.y += (ty - rp.y) * recon;
+                    }
+                    rp.angle = input.aim_angle as f64;
                 } else {
-                    rp.moving = dist_sq > 0.35;
-                    rp.x += (tx - rp.x) * alpha_p;
-                    rp.y += (ty - rp.y) * alpha_p;
-                    rp.angle = lerp_angle(rp.angle, ta, alpha_p);
+                    let dist_sq = (tx - rp.x).powi(2) + (ty - rp.y).powi(2);
+                    if dist_sq > 180.0 * 180.0 {
+                        rp.x = tx;
+                        rp.y = ty;
+                        rp.angle = ta;
+                        rp.moving = false;
+                    } else {
+                        rp.moving = dist_sq > 0.35;
+                        rp.x += (tx - rp.x) * alpha_p;
+                        rp.y += (ty - rp.y) * alpha_p;
+                        rp.angle = lerp_angle(rp.angle, ta, alpha_p);
+                    }
                 }
             }
             _ => {
@@ -1366,14 +1435,18 @@ fn draw_obstacles(ctx: &CanvasRenderingContext2d, stage: StageId, sprites: &Spri
     match stage {
         StageId::NeonCyber => {
             ctx.save();
-            ctx.set_fill_style_str("rgba(15, 23, 42, 0.92)");
-            ctx.set_stroke_style_str("#ff2a85");
-            ctx.set_shadow_color("#ff2a85");
-            ctx.set_shadow_blur(12.0);
-            ctx.set_line_width(2.0);
+            ctx.set_shadow_blur(0.0);
             for obs in stage.obstacles() {
-                ctx.fill_rect(obs.x as f64, obs.y as f64, obs.w as f64, obs.h as f64);
-                ctx.stroke_rect(obs.x as f64, obs.y as f64, obs.w as f64, obs.h as f64);
+                let (ox, oy, ow, oh) = (obs.x as f64, obs.y as f64, obs.w as f64, obs.h as f64);
+                ctx.set_fill_style_str("rgba(15, 23, 42, 0.92)");
+                ctx.fill_rect(ox, oy, ow, oh);
+                // Fast layered neon glow (no expensive shadowBlur)
+                ctx.set_stroke_style_str("rgba(255, 42, 133, 0.28)");
+                ctx.set_line_width(7.0);
+                ctx.stroke_rect(ox, oy, ow, oh);
+                ctx.set_stroke_style_str("#ff2a85");
+                ctx.set_line_width(2.0);
+                ctx.stroke_rect(ox, oy, ow, oh);
             }
             ctx.restore();
         }
@@ -1701,19 +1774,22 @@ fn draw_bullets(
         match stage {
             StageId::NeonCyber => {
                 ctx.save();
-                ctx.set_shadow_color(&b.color);
-                ctx.set_shadow_blur(12.0);
                 if dx * dx + dy * dy > 1.0 {
                     ctx.set_stroke_style_str(&b.color);
                     ctx.set_line_width((br * 0.75).max(2.8));
-                    ctx.set_global_alpha(0.65);
+                    ctx.set_global_alpha(0.55);
                     ctx.begin_path();
                     ctx.move_to(bx - dx * 2.2, by - dy * 2.2);
                     ctx.line_to(bx, by);
                     ctx.stroke();
-                    ctx.set_global_alpha(1.0);
                 }
+                // Fast layered glow halo + bright core
                 ctx.set_fill_style_str(&b.color);
+                ctx.set_global_alpha(0.28);
+                ctx.begin_path();
+                let _ = ctx.arc(bx, by, br * 1.9, 0.0, PI * 2.0);
+                ctx.fill();
+                ctx.set_global_alpha(1.0);
                 ctx.begin_path();
                 let _ = ctx.arc(bx, by, br, 0.0, PI * 2.0);
                 ctx.fill();
@@ -2213,10 +2289,6 @@ fn draw_effects(
         ctx.save();
         ctx.set_global_alpha(alpha);
         ctx.set_stroke_style_str(&ring.color);
-        if stage == StageId::NeonCyber {
-            ctx.set_shadow_color(&ring.color);
-            ctx.set_shadow_blur(10.0);
-        }
         ctx.set_line_width(2.6);
         if stage == StageId::ArcanePixel {
             let r = ring.radius.round();
@@ -2237,8 +2309,6 @@ fn draw_effects(
         ctx.set_fill_style_str(&p.color);
         match stage {
             StageId::NeonCyber => {
-                ctx.set_shadow_color(&p.color);
-                ctx.set_shadow_blur(8.0);
                 ctx.begin_path();
                 let _ = ctx.arc(p.x, p.y, sz, 0.0, PI * 2.0);
                 ctx.fill();
@@ -2583,6 +2653,28 @@ fn render_frame(
             0.016
         };
         s.last_frame_ms = now_ms;
+
+        // Rolling FPS counter & periodic WebSocket Ping (every 1.5s)
+        s.fps_frames += 1;
+        if s.fps_window_start_ms == 0.0 {
+            s.fps_window_start_ms = now_ms;
+        } else if now_ms - s.fps_window_start_ms >= 500.0 {
+            let secs = (now_ms - s.fps_window_start_ms) * 0.001;
+            s.fps = (s.fps_frames as f64 / secs).round() as u32;
+            s.fps_frames = 0;
+            s.fps_window_start_ms = now_ms;
+            if let Some(perf_el) = doc.get_element_by_id("hud-perf") {
+                let ping_txt = match s.ping_ms {
+                    Some(ms) => format!("{}ms", ms.round() as u32),
+                    None => "--ms".to_string(),
+                };
+                perf_el.set_text_content(Some(&format!("{} FPS • {}", s.fps, ping_txt)));
+            }
+        }
+        if s.connected && (now_ms - s.last_ping_ms) >= 1500.0 {
+            send_client_msg(&s, &ClientMsg::Ping(js_sys::Date::now()));
+            s.last_ping_ms = now_ms;
+        }
 
         update_interpolation(&mut s, dt, now_ms);
         process_effects_and_particles(&mut s, dt);
