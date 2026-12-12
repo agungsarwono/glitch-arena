@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NEON BREACH — Cyber Top-Down Arena</title>
+  <link data-trunk rel="rust" data-wasm-opt="0" />
+  <style>
+    * {
+      box-sizing: border-box;
+      user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #050811;
+      color: #e2f1ff;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    #game-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+    }
+
+    #game-canvas.in-game {
+      cursor: none;
+    }
+
+    #hud {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 12px 16px;
+      min-width: 200px;
+      background: rgba(5, 10, 24, 0.78);
+      border: 1px solid rgba(0, 245, 255, 0.35);
+      border-radius: 8px;
+      box-shadow: 0 0 18px rgba(0, 245, 255, 0.15);
+      pointer-events: none;
+    }
+
+    .hud-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      letter-spacing: 0.08em;
+    }
+
+    .hud-label {
+      color: #7dd3fc;
+      opacity: 0.85;
+    }
+
+    .hud-value {
+      font-weight: 700;
+      color: #00f5ff;
+    }
+
+    #hud-status.offline {
+      color: #ff2a85;
+    }
+
+    #leaderboard {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      z-index: 10;
+      min-width: 230px;
+      padding: 12px 14px;
+      background: rgba(5, 10, 24, 0.78);
+      border: 1px solid rgba(168, 85, 247, 0.45);
+      border-radius: 8px;
+      box-shadow: 0 0 18px rgba(168, 85, 247, 0.16);
+      pointer-events: none;
+    }
+
+    .panel-title {
+      margin: 0 0 8px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      color: #c084fc;
+    }
+
+    #leaderboard-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .lb-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 3px 6px;
+      font-size: 12px;
+      border-radius: 4px;
+    }
+
+    .lb-row.me {
+      background: rgba(0, 245, 255, 0.14);
+      border: 1px solid rgba(0, 245, 255, 0.35);
+    }
+
+    .lb-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 150px;
+    }
+
+    .lb-score {
+      font-weight: 700;
+      color: #e2f1ff;
+    }
+
+    #kill-feed {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+      pointer-events: none;
+    }
+
+    .kill-pill {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      background: rgba(5, 10, 24, 0.82);
+      border: 1px solid rgba(255, 42, 133, 0.35);
+      border-radius: 6px;
+      box-shadow: 0 0 12px rgba(255, 42, 133, 0.15);
+    }
+
+    .kill-sep {
+      color: #94a3b8;
+      font-size: 11px;
+    }
+
+    #controls-hint {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      padding: 8px 16px;
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      color: rgba(186, 230, 253, 0.8);
+      background: rgba(5, 10, 24, 0.7);
+      border: 1px solid rgba(0, 245, 255, 0.22);
+      border-radius: 999px;
+      pointer-events: none;
+    }
+
+    #join-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at center, rgba(10, 20, 44, 0.75), rgba(5, 8, 17, 0.92));
+      backdrop-filter: blur(4px);
+    }
+
+    #join-overlay.hidden {
+      display: none;
+    }
+
+    .join-card {
+      width: min(92vw, 380px);
+      padding: 28px 24px;
+      background: rgba(7, 13, 28, 0.94);
+      border: 1px solid #00f5ff;
+      border-radius: 12px;
+      box-shadow: 0 0 35px rgba(0, 245, 255, 0.25), inset 0 0 20px rgba(255, 42, 133, 0.08);
+      text-align: center;
+    }
+
+    .join-title {
+      margin: 0 0 6px;
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: 0.16em;
+      color: #00f5ff;
+      text-shadow: 0 0 14px rgba(0, 245, 255, 0.75);
+    }
+
+    .join-subtitle {
+      margin: 0 0 22px;
+      font-size: 12px;
+      letter-spacing: 0.12em;
+      color: #ff2a85;
+    }
+
+    #name-input {
+      width: 100%;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      font-family: inherit;
+      font-size: 15px;
+      letter-spacing: 0.08em;
+      color: #ffffff;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(0, 245, 255, 0.45);
+      border-radius: 8px;
+      outline: none;
+      text-align: center;
+      user-select: text;
+    }
+
+    #name-input:focus {
+      border-color: #00f5ff;
+      box-shadow: 0 0 12px rgba(0, 245, 255, 0.4);
+    }
+
+    #join-btn {
+      width: 100%;
+      padding: 12px 16px;
+      font-family: inherit;
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: 0.16em;
+      color: #050811;
+      background: linear-gradient(90deg, #00f5ff, #38bdf8);
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      box-shadow: 0 0 18px rgba(0, 245, 255, 0.45);
+      transition: transform 0.1s ease, filter 0.15s ease;
+    }
+
+    #join-btn:hover {
+      filter: brightness(1.12);
+    }
+
+    #join-btn:active {
+      transform: scale(0.98);
+    }
+
+    #join-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+      filter: grayscale(0.4);
+    }
+
+    #join-error {
+      min-height: 18px;
+      margin: -6px 0 10px;
+      font-size: 12px;
+      letter-spacing: 0.04em;
+      color: #ff2a85;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+
+  <div id="hud">
+    <div class="hud-row">
+      <span class="hud-label">AGENT</span>
+      <span id="hud-name" class="hud-value">-</span>
+    </div>
+    <div class="hud-row">
+      <span class="hud-label">LINK</span>
+      <span id="hud-status" class="hud-value offline">CONNECTING...</span>
+    </div>
+    <div class="hud-row">
+      <span class="hud-label">INTEGRITY</span>
+      <span id="hud-hp" class="hud-value">100 / 100</span>
+    </div>
+    <div class="hud-row">
+      <span class="hud-label">KILLS</span>
+      <span id="hud-score" class="hud-value">0</span>
+    </div>
+    <div class="hud-row">
+      <span class="hud-label">DASH</span>
+      <span id="hud-dash" class="hud-value">READY</span>
+    </div>
+    <div class="hud-row">
+      <span class="hud-label">AUDIO</span>
+      <span id="hud-audio" class="hud-value">ON</span>
+    </div>
+  </div>
+
+  <div id="leaderboard">
+    <div class="panel-title">LEADERBOARD</div>
+    <div id="leaderboard-list"></div>
+  </div>
+
+  <div id="kill-feed"></div>
+
+  <div id="controls-hint">WASD: MOVE &nbsp;•&nbsp; MOUSE: AIM / FIRE &nbsp;•&nbsp; SPACE / SHIFT: DASH &nbsp;•&nbsp; M: MUTE</div>
+
+  <div id="join-overlay">
+    <div class="join-card">
+      <h1 class="join-title">PILIH NICKNAME</h1>
+      <p class="join-subtitle">Nickname kamu akan terlihat oleh semua pemain di arena</p>
+      <input id="name-input" type="text" maxlength="16" autocomplete="off" placeholder="Masukkan nickname..." autofocus />
+      <div id="join-error"></div>
+      <button id="join-btn" type="button" disabled>CONNECTING...</button>
+    </div>
+  </div>
+</body>
+</html>
